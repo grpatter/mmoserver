@@ -28,6 +28,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #ifndef ANH_ZONESERVER_MISSION_OBJECT_H
 #define ANH_ZONESERVER_MISSION_OBJECT_H
 
+#include <string>
 #include "Object.h"
 
 class PlayerObject;
@@ -154,6 +155,19 @@ public:
         mReward = reward;
     }
 
+    // The side a faction terminal's mission serves ("imperial", "rebel";
+    // empty for a neutral one), and the standing it pays with that side.
+    const std::string&	getFaction() const {
+        return mFaction;
+    }
+    int32				getFactionPoints() const {
+        return mFactionPoints;
+    }
+    void				setFaction(const std::string& faction, int32 points) {
+        mFaction = faction;
+        mFactionPoints = points;
+    }
+
     int					getDifficulty() {
         return mDifficulty;
     }
@@ -226,6 +240,11 @@ public:
     Buff*				getEntertainingTimer() {
         return mEntertainingTimer;
     }
+    uint64				getPerformanceStart() const { return mPerformanceStart; }
+    void				setPerformanceStart(uint64 time) { mPerformanceStart = time; }
+    // crafting missions: which part (MissionManager's crafting parts), or -1
+    int					getCraftingPart() const { return mCraftingPart; }
+    void				setCraftingPart(int part) { mCraftingPart = part; }
     void				setEntertainingTimer(Buff* timer) {
         mEntertainingTimer = timer;
     }
@@ -241,6 +260,21 @@ public:
     }
     void				setTaskId(uint64 task_id) {
         mTaskId = task_id;
+    }
+
+    // Destroy missions: the lairs row used as the target's template, the
+    // spawned lair's object id, and whether it has been asked for.
+    uint64				getLairsTypeId() {
+        return mLairsTypeId;
+    }
+    void				setLairsTypeId(uint64 id) {
+        mLairsTypeId = id;
+    }
+    uint64				getLairId() {
+        return mLairId;
+    }
+    void				setLairId(uint64 id) {
+        mLairId = id;
     }
 
 
@@ -263,6 +297,8 @@ protected:
 
     int						mReward;				//Credit amount to reward upon mission complete
     int						mDifficulty;            //Diffaculty\Efficiency
+    std::string				mFaction;
+    int32					mFactionPoints;
     BString					mCreator;				//UNICODE
 
     BString					mDetailFile;			//ASCII
@@ -283,6 +319,10 @@ protected:
     bool					mInProgress;			//set to true when the player starts the buff used in entertainer missions
 
     uint64					mTaskId;
+    uint64					mPerformanceStart;
+    int						mCraftingPart;			// crafting missions: the part to build, or -1		// entertainer missions: local time the timed performance began
+    uint64					mLairsTypeId;
+    uint64					mLairId;
 
 private:
 

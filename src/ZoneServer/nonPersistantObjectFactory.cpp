@@ -115,7 +115,7 @@ void NonPersistantObjectFactory::handleDatabaseJobComplete(void* ref,DatabaseRes
 
             mDatabase->executeSqlAsync(this,asContainer,"SELECT attributes.name,item_family_attribute_defaults.attribute_value,attributes.internal"
                                        " FROM %s.item_family_attribute_defaults"
-                                       " INNER %s.JOIN attributes ON (item_family_attribute_defaults.attribute_id = attributes.id)"
+                                       " INNER JOIN %s.attributes ON (item_family_attribute_defaults.attribute_id = attributes.id)"
                                        " WHERE item_family_attribute_defaults.item_type_id = %u ORDER BY item_family_attribute_defaults.attribute_order",
                                        mDatabase->galaxy(),mDatabase->galaxy(),item->getItemType());
            
@@ -216,8 +216,8 @@ TangibleObject* NonPersistantObjectFactory::spawnTangible(StructureItemTemplate*
 
 	tangible->setModelString(placableTemplate->structureObjectString);
 
-	//create it in the world
-	tangible->mDirection = player->mDirection;
+	// It keeps its template's facing (a camp's chair faces its fire), not
+	// the player's.
 	//tangible->setTypeOptions(0xffffffff);
 
 	gWorldManager->addObject(tangible);			

@@ -27,6 +27,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "DatabaseManager/DatabaseImplementationMySql.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include <cppconn/exception.h>
 #include <cppconn/statement.h>
+#include <cppconn/prepared_statement.h>
 #include <cppconn/resultset.h>
 
 #include "Utils/bstring.h"
@@ -62,18 +64,62 @@ DatabaseImplementationMySql::DatabaseImplementationMySql(
     const std::string& user, 
     const std::string& pass, 
     const std::string& schema)
+    : host_(host)
+    , port_(port)
+    , user_(user)
+    , pass_(pass)
+    , schema_(schema)
 {
+    connect_();
+
+    connection_->getDriver()->threadInit();
+}
+
+
+void DatabaseImplementationMySql::connect_() {
     sql::Driver* driver = sql::mysql::get_driver_instance();
     
     sql::ConnectOptionsMap connection_options;
-    connection_options["hostName"] = host;
-    connection_options["userName"] = user;
-    connection_options["password"] = pass;
-    connection_options["schema"] = schema;
+    connection_options["hostName"] = host_;
+    connection_options["port"] = static_cast<int>(port_);
+    connection_options["userName"] = user_;
+    connection_options["password"] = pass_;
+    connection_options["schema"] = schema_;
 
-    connection_.reset(driver->connect(connection_options));
+    try {
+        connection_.reset(driver->connect(connection_options));
+    } catch(const sql::SQLException& e) {
+        // The exception text alone ("Unable to connect to host:port") does
+        // not say why; the MySQL error code does (2003: nothing listening or
+        // a firewall, 1045: user or password, 1130: host not allowed).
+        LOG(ERR) << "Database connection to " << user_ << "@" << host_ << ":" << port_
+                 << " failed: " << e.what() << " (MySQL error " << e.getErrorCode()
+                 << ", SQLSTATE " << e.getSQLState() << ")";
+        throw;
+    }
+    last_used_ = std::chrono::steady_clock::now();
+}
 
-    connection_->getDriver()->threadInit();
+
+// The database server closes connections left idle longer than its
+// wait_timeout (8 hours by default), after which every query fails. Before
+// using a connection that has been idle for a while, check it is still open
+// and replace it if not.
+void DatabaseImplementationMySql::reconnectIfIdleTooLong_() {
+    const auto now = std::chrono::steady_clock::now();
+    const bool idle = now - last_used_ > std::chrono::seconds(30);
+    last_used_ = now;
+
+    if (!idle || connection_->isValid()) {
+        return;
+    }
+
+    LOG(WARNING) << "Database connection was closed by the server, reconnecting";
+    try {
+        connect_();
+    } catch(const sql::SQLException& e) {
+        LOG(ERR) << "Database reconnect failed: " << e.what();
+    }
 }
 
 
@@ -84,6 +130,8 @@ DatabaseImplementationMySql::~DatabaseImplementationMySql() {
 
 DatabaseResult* DatabaseImplementationMySql::executeSql(const std::string& sql, bool procedure) {
     DatabaseResult* result = nullptr;
+
+    reconnectIfIdleTooLong_();
 
     try {
         //DLOG(INFO) << sql;
@@ -97,6 +145,34 @@ DatabaseResult* DatabaseImplementationMySql::executeSql(const std::string& sql, 
         result = new(ResultPool::ordered_malloc()) DatabaseResult(*this, statement, result_set, procedure);
     } catch(const sql::SQLException& e) {
         LOG(FATAL) << e.what();
+    }
+
+    return result;
+}
+
+
+DatabaseResult* DatabaseImplementationMySql::executePrepared(const std::string& sql, const std::vector<std::string>& params, bool procedure) {
+    DatabaseResult* result = nullptr;
+
+    reconnectIfIdleTooLong_();
+
+    try {
+        std::unique_ptr<sql::PreparedStatement> statement(connection_->prepareStatement(sql));
+        for (size_t i = 0; i < params.size(); ++i) {
+            statement->setString(static_cast<unsigned int>(i + 1), params[i]);
+        }
+        statement->execute();
+
+        sql::ResultSet* result_set = statement->getResultSet();
+
+        // A PreparedStatement is a Statement: the result owns and frees it.
+        result = new(ResultPool::ordered_malloc()) DatabaseResult(*this, statement.release(), result_set, procedure);
+        result->setPrepared();
+    } catch(const sql::SQLException& e) {
+        // The values come from players: a value the database refuses (too
+        // long for its column, say) fails this query, not the server.
+        LOG(ERR) << "Prepared statement failed: " << e.what() << " (MySQL error "
+                 << e.getErrorCode() << "): " << sql;
     }
 
     return result;
@@ -194,9 +270,12 @@ uint32_t DatabaseImplementationMySql::escapeString(char* target, const char* sou
     }
 
     sql::mysql::MySQL_Connection* mysql_conn = dynamic_cast<sql::mysql::MySQL_Connection*>(connection_.get()); 
-    std::string tmp = mysql_conn->escapeString(source);
-        
-    strncpy(target, tmp.c_str(), tmp.length());
+    // Escape all `length` bytes: binary data (mail attachments, UTF-16)
+    // contains zero bytes, and passing `source` as a C string cut it at the
+    // first one, so attachments were stored as a byte or two.
+    std::string tmp = mysql_conn->escapeString(std::string(source, length));
+
+    memcpy(target, tmp.data(), tmp.length());
     target[tmp.length()] = 0;
 
     return tmp.length();
@@ -292,8 +371,15 @@ void DatabaseImplementationMySql::processFieldBinding_(
         }
                                   
         case DFT_raw: {
+            // Raw bytes, e.g. a mail's attachments (UTF-16 data, full of
+            // zero bytes): copy them all, up to the field's size. strncpy
+            // stopped at the first zero, so attachments came back empty.
             std::string tmp = result->getString(result_field_id);
-            strncpy(&((char*)object)[binding->getField(field_id).offset], tmp.c_str(), tmp.length());
+            const DataField& raw_field = binding->getField(field_id);
+            size_t length = std::min<size_t>(tmp.length(), raw_field.size);
+            char* destination = &((char*)object)[raw_field.offset];
+            memcpy(destination, tmp.data(), length);
+            memset(destination + length, 0, raw_field.size - length);
             break;
         }
 

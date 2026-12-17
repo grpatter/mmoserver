@@ -278,11 +278,15 @@ void ObjectFactory::requestNewTravelTicket(ObjectFactoryCallback* ofCallback,Tic
     std::string dstPlanet(gWorldManager->getPlanetNameById(static_cast<uint8>(ticketProperties.dstPlanetId)));
     srcPlanet = mDatabase->escapeString(srcPlanet);
     dstPlanet = mDatabase->escapeString(dstPlanet);
+    // Point names too: "Nym's Stronghold" broke the query, so the ticket was
+    // paid for but never created.
+    std::string srcPoint = mDatabase->escapeString(ticketProperties.srcPoint->descriptor);
+    std::string dstPoint = mDatabase->escapeString(ticketProperties.dstPoint->descriptor);
 
     stringstream query_stream;
     query_stream << "SELECT "<<mDatabase->galaxy() << ".sf_TravelTicketCreate("
-                 << "'" << srcPlanet << "', '" << ticketProperties.srcPoint->descriptor << "', "
-                 << "'" << dstPlanet << "', '" << ticketProperties.dstPoint->descriptor << "', "
+                 << "'" << srcPlanet << "', '" << srcPoint << "', "
+                 << "'" << dstPlanet << "', '" << dstPoint << "', "
                  << parentId << "," << 0.0f << "," << 0.0f << ","
                  << 0.0f << "," << planetId << ")";
 
@@ -721,18 +725,15 @@ void ObjectFactory::requestTanoNewParent(ObjectFactoryCallback* ofCallback,uint6
     }
     }
 
+    // An UPDATE returns no rows: reading one dereferenced a null result set
+    // and crashed the zone (a bazaar purchase). Once the new parent is set,
+    // load the object by its id.
     mDatabase->executeAsyncSql(query_stream, [=] (DatabaseResult* result) {
         if (!result) {
+            LOG(WARNING) << "Could not give object " << ObjectId << " its new parent " << parentId;
             return;
         }
-
-        std::unique_ptr<sql::ResultSet>& result_set = result->getResultSet();
-
-        if (!result_set->next()) {
-            LOG(WARNING) << "Create item failed";
-            return;
-        }
-        mTangibleFactory->requestObject(ofCallback,result_set->getUInt64(1), Group, 0, 0);
+        mTangibleFactory->requestObject(ofCallback, ObjectId, Group, 0, 0);
     });
 }
 

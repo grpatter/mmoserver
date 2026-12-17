@@ -153,6 +153,8 @@ public:
 	void						addAttributeIncDB(BString key,std::string value);
 	bool						hasAttribute(BString key) const;
 	void						removeAttribute(BString key);
+	// Removes it from the map, the display order and the item's row.
+	void						removeAttributeIncDB(BString key);
 	AttributeOrderList*			getAttributeOrder(){ return &mAttributeOrderList; }
 
 	// internal attributes, only used server side
@@ -221,6 +223,8 @@ public:
         * \returns glm::vec3 The world position of an object.
         */
     glm::vec3 getWorldPosition() const;
+    // A world position in a building's own coordinates (its cells', its layout's).
+    static glm::vec3 toBuildingCoordinates(const Object* building, const glm::vec3& world);
 
     /*! Returns the current object's root (permission giving) parent. If the object is the root it returns itself.
         *

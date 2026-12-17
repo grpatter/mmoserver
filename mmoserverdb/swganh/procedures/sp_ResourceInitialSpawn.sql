@@ -42,7 +42,7 @@ DROP PROCEDURE IF EXISTS `sp_ResourceInitialSpawn`;
 DELIMITER $$
 
 /*!50003 SET @TEMP_SQL_MODE=@@SQL_MODE, SQL_MODE='' */ $$
-CREATE DEFINER=`root`@`localhost` PROCEDURE `sp_ResourceInitialSpawn`()
+CREATE PROCEDURE `sp_ResourceInitialSpawn`() SQL SECURITY INVOKER
 BEGIN
 
 --
@@ -516,10 +516,13 @@ REPEAT
 		generated_planet_id,
     		generated_bazaar_catid;
 
-	SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
-	SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
-
-	SET final_name = CONCAT(begin_name,end_name);
+	-- Names are random and unique: a duplicate would be skipped by the 1062
+	-- handler and break the spawn config insert after it.
+	REPEAT
+		SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
+		SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
+		SET final_name = CONCAT(begin_name,end_name);
+	UNTIL NOT EXISTS (SELECT 1 FROM swganh.resources WHERE name = final_name) END REPEAT;
 	SET final_er = rand() * (generated_er_max - generated_er_min) + generated_er_min;
 	SET final_cr = rand() * (generated_cr_max - generated_cr_min) + generated_cr_min;
 	SET final_cd = rand() * (generated_cd_max - generated_cd_min) + generated_cd_min;
@@ -531,7 +534,7 @@ REPEAT
 	SET final_sr = rand() * (generated_sr_max - generated_sr_min) + generated_sr_min;
 	SET final_ut = rand() * (generated_ut_max - generated_ut_min) + generated_ut_min;
 	SET final_pe = rand() * (generated_pe_max - generated_pe_min) + generated_pe_min;
-	SET generated_spawn_end = (RAND() * (generated_time_min - generated_time_max) + generated_time_min);
+	SET generated_spawn_end = (RAND() * (generated_time_max - generated_time_min) + generated_time_min);
 	SET final_spawn_end = DATE_ADD(NOW(), INTERVAL generated_spawn_end DAY);
 	
 	INSERT INTO swganh.resources VALUES (
@@ -632,10 +635,13 @@ REPEAT
     generated_bazaar_catid;
 
 		
-	SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
-	SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
-
-	SET final_name = CONCAT(begin_name,end_name);
+	-- Names are random and unique: a duplicate would be skipped by the 1062
+	-- handler and break the spawn config insert after it.
+	REPEAT
+		SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
+		SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
+		SET final_name = CONCAT(begin_name,end_name);
+	UNTIL NOT EXISTS (SELECT 1 FROM swganh.resources WHERE name = final_name) END REPEAT;
 	SET final_er = rand() * (generated_er_max - generated_er_min) + generated_er_min;
 	SET final_cr = rand() * (generated_cr_max - generated_cr_min) + generated_cr_min;
 	SET final_cd = rand() * (generated_cd_max - generated_cd_min) + generated_cd_min;
@@ -647,7 +653,7 @@ REPEAT
 	SET final_sr = rand() * (generated_sr_max - generated_sr_min) + generated_sr_min;
 	SET final_ut = rand() * (generated_ut_max - generated_ut_min) + generated_ut_min;
 	SET final_pe = rand() * (generated_pe_max - generated_pe_min) + generated_pe_min;
-	SET generated_spawn_end = (RAND() * (generated_time_min - generated_time_max) + generated_time_min);
+	SET generated_spawn_end = (RAND() * (generated_time_max - generated_time_min) + generated_time_min);
 	SET final_spawn_end = DATE_ADD(NOW(), INTERVAL generated_spawn_end DAY);
 
 
@@ -779,10 +785,13 @@ REPEAT
     generated_bazaar_catid;
 
 
-	SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
-	SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
-
-	SET final_name = CONCAT(begin_name,end_name);
+	-- Names are random and unique: a duplicate would be skipped by the 1062
+	-- handler and break the spawn config insert after it.
+	REPEAT
+		SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
+		SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
+		SET final_name = CONCAT(begin_name,end_name);
+	UNTIL NOT EXISTS (SELECT 1 FROM swganh.resources WHERE name = final_name) END REPEAT;
 	SET final_er = rand() * (generated_er_max - generated_er_min) + generated_er_min;
 	SET final_cr = rand() * (generated_cr_max - generated_cr_min) + generated_cr_min;
 	SET final_cd = rand() * (generated_cd_max - generated_cd_min) + generated_cd_min;
@@ -794,7 +803,7 @@ REPEAT
 	SET final_sr = rand() * (generated_sr_max - generated_sr_min) + generated_sr_min;
 	SET final_ut = rand() * (generated_ut_max - generated_ut_min) + generated_ut_min;
 	SET final_pe = rand() * (generated_pe_max - generated_pe_min) + generated_pe_min;
-	SET generated_spawn_end = (RAND() * (generated_time_min - generated_time_max) + generated_time_min);
+	SET generated_spawn_end = (RAND() * (generated_time_max - generated_time_min) + generated_time_min);
 	SET final_spawn_end = DATE_ADD(NOW(), INTERVAL generated_spawn_end DAY);
 
 	INSERT INTO swganh.resources VALUES (
@@ -925,10 +934,13 @@ REPEAT
     		generated_bazaar_catid;
 
 		
-	SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
-	SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
-
-	SET final_name = CONCAT(begin_name,end_name);
+	-- Names are random and unique: a duplicate would be skipped by the 1062
+	-- handler and break the spawn config insert after it.
+	REPEAT
+		SELECT name FROM resource_name_begin ORDER BY RAND() limit 1 INTO begin_name;
+		SELECT name FROM resource_name_end ORDER BY RAND() limit 1 INTO end_name;
+		SET final_name = CONCAT(begin_name,end_name);
+	UNTIL NOT EXISTS (SELECT 1 FROM swganh.resources WHERE name = final_name) END REPEAT;
 	SET final_er = rand() * (generated_er_max - generated_er_min) + generated_er_min;
 	SET final_cr = rand() * (generated_cr_max - generated_cr_min) + generated_cr_min;
 	SET final_cd = rand() * (generated_cd_max - generated_cd_min) + generated_cd_min;
@@ -940,7 +952,7 @@ REPEAT
 	SET final_sr = rand() * (generated_sr_max - generated_sr_min) + generated_sr_min;
 	SET final_ut = rand() * (generated_ut_max - generated_ut_min) + generated_ut_min;
 	SET final_pe = rand() * (generated_pe_max - generated_pe_min) + generated_pe_min;
-	SET generated_spawn_end = (RAND() * (generated_time_min - generated_time_max) + generated_time_min);
+	SET generated_spawn_end = (RAND() * (generated_time_max - generated_time_min) + generated_time_min);
 	SET final_spawn_end = DATE_ADD(NOW(), INTERVAL generated_spawn_end DAY);
 
 	INSERT INTO swganh.resources VALUES (

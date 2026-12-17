@@ -181,6 +181,38 @@ void MessageLib::SendSpatialEmote(CreatureObject* source, uint32_t emote_id, uin
 // sit on chair/bank
 //
 
+void MessageLib::sendWeaponRanges(PlayerObject* player, uint64 weaponId, const std::string& layout, const std::vector<double>& values)
+{
+    if (!_checkPlayer(player))
+    {
+        return;
+    }
+
+    mMessageFactory->StartMessage();
+    mMessageFactory->addUint32(opObjControllerMessage);
+    mMessageFactory->addUint32(0x0000000B);
+    mMessageFactory->addUint32(opWeaponRanges);
+    mMessageFactory->addUint64(player->getId());
+    mMessageFactory->addUint32(0);
+    mMessageFactory->addUint64(weaponId);
+    for (size_t i = 0; i < layout.size() && i < values.size(); ++i)
+    {
+        if (layout[i] == 'f')
+        {
+            mMessageFactory->addFloat(static_cast<float>(values[i]));
+        }
+        else
+        {
+            double rounded = values[i] < 0 ? values[i] - 0.5 : values[i] + 0.5;
+            mMessageFactory->addUint32(static_cast<uint32>(static_cast<int32>(rounded)));
+        }
+    }
+
+    (player->getClient())->SendChannelA(mMessageFactory->EndMessage(), player->getAccountId(), CR_Client, 5);
+}
+
+//======================================================================================================================
+
 void MessageLib::sendSitOnObject(CreatureObject* creatureObject)
 {
     mMessageFactory->StartMessage();
@@ -290,7 +322,7 @@ void MessageLib::sendCreatureAnimation(CreatureObject* srcObject,const std::stri
 // posture update
 //
 
-void MessageLib::sendSelfPostureUpdate(PlayerObject* playerObject)
+void MessageLib::sendSelfPostureUpdate(CreatureObject* playerObject)
 {
     mMessageFactory->StartMessage();
     mMessageFactory->addUint32(opObjControllerMessage);
@@ -1500,7 +1532,7 @@ bool MessageLib::sendGenericIntResponse(uint32 value,uint8 counter,PlayerObject*
 // combat spam
 //
 
-void MessageLib::sendCombatSpam(Object* attacker,Object* defender,int32 damage,BString stfFile,BString stfVar,Item* item,uint8 colorFlag,BString customText)
+void MessageLib::sendCombatSpam(Object* attacker,Object* defender,int32 damage,BString stfFile,BString stfVar,Item* item,uint8 colorFlag,BString customText, bool toSelf)
 {
     mMessageFactory->StartMessage();
     mMessageFactory->addUint32(opObjControllerMessage);
@@ -1532,8 +1564,10 @@ void MessageLib::sendCombatSpam(Object* attacker,Object* defender,int32 damage,B
     mMessageFactory->addString(customText);
 
     Message* newMessage = mMessageFactory->EndMessage();
-    //this is fastpath
-    _sendToInRangeUnreliable(newMessage,attacker,5,true);
+    // The client shows combat spam only when it is addressed to the player's
+    // own object: each player in range gets a copy addressed to it, so the
+    // one attacked sees what attacks it, not only what it attacks.
+    _sendToInRangeUnreliableAddressed(newMessage,attacker,5,toSelf,(defender && defender != attacker) ? defender : NULL);
 
     /*
         PlayerObjectSet* inRangePlayers	= attacker->getKnownPlayers();
@@ -1630,7 +1664,17 @@ void MessageLib::sendFlyText(Object* source, PlayerObject* playerObject, const s
     mMessageFactory->addUint8(blue);
     mMessageFactory->addUint8(display);
 
-    _sendToInRangeUnreliableChatGroup(mMessageFactory->EndMessage(), dynamic_cast<CreatureObject*>(source), 5, 0);
+    Message* message = mMessageFactory->EndMessage();
+
+    // The source can be any object (the tutorial uses a drum), so send by
+    // the player: to their group if they are in one, otherwise to them.
+    if(playerObject->getGroupId()) {
+        _sendToInRangeUnreliableChatGroup(message, playerObject, 5, 0);
+    } else if(_checkPlayer(playerObject)) {
+        playerObject->getClient()->SendChannelAUnreliable(message, playerObject->getAccountId(), CR_Client, 5);
+    } else {
+        mMessageFactory->DestroyMessage(message);
+    }
 }
 
 //======================================================================================================================
@@ -1775,8 +1819,10 @@ void MessageLib::sendIDChangeMessage(PlayerObject* targetObject,PlayerObject* sr
     mMessageFactory->addUint32(srcObject->getSkillModValue(SMod_body));
     mMessageFactory->addUint32(srcObject->getSkillModValue(SMod_face));
 
+    // The changes are kept on the customer (otherObject), whichever side
+    // this goes to.
     //body options
-    AttributesList* aList = targetObject->getIdAttributesList();
+    AttributesList* aList = otherObject->getIdAttributesList();
     AttributesList::iterator it = aList->begin();
     mMessageFactory->addUint32(aList->size());
 
@@ -1788,7 +1834,7 @@ void MessageLib::sendIDChangeMessage(PlayerObject* targetObject,PlayerObject* sr
     }
 
     //body options
-    ColorList* cList = targetObject->getIdColorList();
+    ColorList* cList = otherObject->getIdColorList();
     ColorList::iterator cIt = cList->begin();
     mMessageFactory->addUint32(cList->size());
 

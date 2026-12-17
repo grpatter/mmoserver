@@ -177,7 +177,10 @@ void Database::process() {
             // result in out of sync queries, for this reason the worker thread
             // is stored with the result, otherwise it is added back to the 
             // idle pool.
-            if (job->result->isMultiResult()) {
+            // A failed query (SQL error) has no result.
+            // A prepared statement's result likewise: freeing it talks to
+            // the server (see DatabaseResult::holdsConnection).
+            if (job->result && job->result->holdsConnection()) {
                 job->result->setWorkerReference(worker);
             } else {
                 idle_worker_queue_.push(worker);
@@ -202,9 +205,53 @@ void Database::process() {
 
             // Free the result and the job
             destroyResult(job->result);
+            job->~DatabaseJob();
             job_pool_.ordered_free(job);
         }
     }
+}
+
+
+static std::vector<std::string> values_(const DatabaseParams& params) {
+    std::vector<std::string> values;
+    values.reserve(params.size());
+    for (const DatabaseParam& p : params) {
+        values.push_back(p.value);
+    }
+    return values;
+}
+
+
+void Database::executePreparedAsync(DatabaseCallback* callback, void* ref, const std::string& sql,
+                                    const DatabaseParams& params, bool procedure) {
+    DatabaseJob* job = new(job_pool_.ordered_malloc()) DatabaseJob();
+    job->old_callback = callback;
+    job->client_reference = ref;
+    job->query = sql;
+    job->params = values_(params);
+    job->prepared = true;
+    job->multi_job = procedure;
+
+    job_pending_queue_.push(job);
+}
+
+
+void Database::executePreparedAsync(const std::string& sql, const DatabaseParams& params,
+                                    AsyncDatabaseCallback callback, bool procedure) {
+    DatabaseJob* job = new(job_pool_.ordered_malloc()) DatabaseJob();
+    job->callback = callback;
+    job->query = sql;
+    job->params = values_(params);
+    job->prepared = true;
+    job->multi_job = procedure;
+
+    job_pending_queue_.push(job);
+}
+
+
+DatabaseResult* Database::executePrepared(const std::string& sql, const DatabaseParams& params,
+                                          bool procedure) {
+    return database_impl_->executePrepared(sql, values_(params), procedure);
 }
 
 
@@ -318,6 +365,11 @@ void Database::executeProcedureAsync(DatabaseCallback* callback,
 
 
 void Database::destroyResult(DatabaseResult* result) {
+    // A failed query has no result; the error was logged when it ran.
+    if (!result) {
+        return;
+    }
+
     DatabaseWorkerThread* worker = result->getWorkerReference();
     
     database_impl_->destroyResult(result);

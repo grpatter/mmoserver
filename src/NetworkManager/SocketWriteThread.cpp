@@ -38,13 +38,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "Utils/rand.h"
 
-#if defined(__GNUC__)
-// GCC implements tr1 in the <tr1/*> headers. This does not conform to the TR1
-// spec, which requires the header without the tr1/ prefix.
-#include <tr1/functional>
-#else
 #include <functional>
-#endif
 
 #if defined(_MSC_VER)
 #ifndef _WINSOCK2API_
@@ -90,8 +84,7 @@ SocketWriteThread::SocketWriteThread(SOCKET socket, Service* service, bool serve
         mServerService = false;
         mMessageMaxSize = network_configuration.getServerToClientReliableSize();
     }
-    //added for later use Obi
-//sessionPipe = new Pipe();
+
 
     // We do have a global clock object, don't use seperate clock and times for every process.
     // mClock = new Anh_Utils::Clock();
@@ -100,7 +93,7 @@ SocketWriteThread::SocketWriteThread(SOCKET socket, Service* service, bool serve
     mCompCryptor = new CompCryptor();
 
     // start our thread
-    boost::thread t(std::tr1::bind(&SocketWriteThread::run, this));
+    boost::thread t(std::bind(&SocketWriteThread::run, this));
 
     mThread = boost::move(t);
 
@@ -172,8 +165,9 @@ void SocketWriteThread::run()
 			//DLOG(INFO) << "sending : " << packetsSend << "Packets";
 		//}
 
-        boost::this_thread::sleep(boost::posix_time::milliseconds(2));
-       // sessionPipe->wait(2000);
+        // 5 ms between sends: 1 ms woke every socket's write thread a
+        // thousand times a second when idle (KNOWN_ISSUES #40).
+        boost::this_thread::sleep(boost::posix_time::milliseconds(5));
     }
 
     // Shutdown internally
@@ -314,7 +308,6 @@ void SocketWriteThread::NewSession(Session* session)
 {
     //using concurrent queue that has a recursive mutex
     mSessionQueue.push(session);
-//    sessionPipe->send('X'); //added for later use Obi
 }
 
 //======================================================================================================================
@@ -342,7 +335,6 @@ void SocketWriteThread::_send(Session* session)
 	// otherwise inform the service that we need destroying
 	if (session->getStatus() != SSTAT_Disconnected)	{
 		mSessionQueue.push(session);
-		//sessionPipe->send('X');//added for later use Obi
 	}	else	{
 		session->setStatus(SSTAT_Destroy);
 		mService->AddSessionToProcessQueue(session);

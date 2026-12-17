@@ -24,6 +24,7 @@ License along with this library; if not, write to the Free Software
 Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 ---------------------------------------------------------------------------------------
 */
+#include "Faction.h"
 #include "AttackableCreature.h"
 #include "Datapad.h"
 #include "Inventory.h"
@@ -37,6 +38,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "StateManager.h"
 #include "WorldManager.h"
 #include "ContainerManager.h"
+#include "CombatManager.h"
 
 #include "MessageLib/MessageLib.h"
 
@@ -264,6 +266,12 @@ void ObjectController::handleSetTarget(Message* message)
     // There is a reason we get data like targets from the client, as handlers (id's) instead of references (pointers).
 
     gMessageLib->sendTargetUpdateDeltasCreo6(creatureObject);
+
+    // The client works out the accuracy it shows from the weapon's ranges.
+    if (PlayerObject* player = dynamic_cast<PlayerObject*>(creatureObject))
+    {
+        gCombatManager->sendWeaponRanges(player);
+    }
 } 
 
 //=============================================================================================================================
@@ -287,12 +295,12 @@ void ObjectController::_handleDeathBlow(uint64 targetId,Message* message,ObjectC
                 // Are we able to perform the DB?
                 if (!player->isIncapacitated() && !player->isDead())
                 {
-                    // Do we have the executioner in targets duel list?
-                    if (target->checkDuelList(player))
+                    // A duel, or the civil war (both Special Forces, opposing sides).
+                    if (target->checkDuelList(player) || areFactionEnemies(player, target))
                     {
                         // here we go... KILL HIM!
 						gMessageLib->SendSystemMessage(::common::OutOfBand("base_player", "death_blow"), player);
-                        target->die();
+                        target->die(player->getId());
                     }
                 }
             }
@@ -313,39 +321,11 @@ void ObjectController::_handleLoot(uint64 targetId, Message *message, ObjectCont
     // Loot creatures
     this->lootAll(targetId, player);
 
-    MissionList::iterator it = datapad->getMissions()->begin();
-    while(it != datapad->getMissions()->end())
-    {
-       MissionObject* mission = dynamic_cast<MissionObject*>(*it);
-       if(mission->getMissionType() != destroy) { ++it; continue; }
-
-       if (glm::distance(player->mPosition, mission->getDestination().Coordinates) < 20)
-       {
-		/*MissionList::iterator it = datapad->getMissions()->begin();
-		while(it != datapad->getMissions()->end())
-		{
-			MissionObject* mission = dynamic_cast<MissionObject*>(*it);
-			if(mission->getMissionType() != destroy) {
-				++it;
-				continue;
-			}
-
-			if (glm::distance(player->mPosition, mission->getDestination().Coordinates) < 20)
-			{
-				gMessageLib->sendPlayClientEffectLocMessage("clienteffect/combat_explosion_lair_large.cef",mission->getDestination().Coordinates,player);
-				gMissionManager->missionComplete(player,mission);
-
-				it = datapad->removeMission(it);
-				delete mission;
-			}
-			else
-			{
-				++it;
-			}
-
-		}*/
-	   }
-	}
+    // Destroy missions used to complete here when the player looted near the
+    // mission's destination; that code is disabled until missions spawn their
+    // lair (KNOWN_ISSUES #28). The loop that remained never advanced past a
+    // destroy mission, so looting with one in the datapad hung the zone.
+    (void)datapad;
 
     return;
 }
@@ -413,36 +393,48 @@ void ObjectController::lootAll(uint64 targetId, PlayerObject* playerObject)
                 int32 lootedCredits = inventory->getCredits();
                 inventory->setCredits(0);
 
-                // Get all items from creature inventory.
-                ObjectIDList*			invObjList	= inventory->getObjects();
-                ObjectIDList::iterator	invObjectIt = invObjList->begin();
+                // Take every item from the creature inventory. Loop over a copy
+                // of the ids: taking an item changes the inventory. (The loop
+                // used to stay on the first item, which nothing removed,
+                // queueing new items without end: the zone stopped answering
+                // and ran out of memory.)
+                ObjectIDList itemIds = *inventory->getObjects();
                 int32 lootedItems = 0;
 
-                while (invObjectIt != invObjList->end())
+                for (ObjectIDList::iterator invObjectIt = itemIds.begin(); invObjectIt != itemIds.end(); ++invObjectIt)
                 {
-                    Object* object = gWorldManager->getObjectById((*invObjectIt));
-
-                    // Move the object to player inventory.
-                    Item* item = dynamic_cast<Item*>(object);
-                    if (item)
+                    Item* item = dynamic_cast<Item*>(gWorldManager->getObjectById(*invObjectIt));
+                    if (!item)
                     {
-                        // TODO: Check for player inventory full, and handle containers and resource containers etc...
-                        // TODO: add the destroy objects to the remove Object interface at one point
-                        //assume size is 1 slot
-                        if(playerInventory->checkSlots(1))
-                        {
-                            gObjectFactory->requestNewDefaultItem(playerInventory, item->getItemFamily(), item->getItemType(), playerInventory->getId(), 99, glm::vec3(), "");
+                        continue;
+                    }
 
-                            //remove from container - destroy for watching players
-							gContainerManager->destroyObjectToRegisteredPlayers(inventory,(*invObjectIt), true);
-				
-                        }
-                        lootedItems++;
-                    }
-                    else
+                    // TODO: handle containers and resource containers etc...
+                    // Assume size is 1 slot. When the player's inventory is
+                    // full, the rest stays on the corpse.
+                    if (!playerInventory->checkSlots(1))
                     {
-                        invObjectIt++;
+                        break;
                     }
+
+                    // The loot is a non-persistent item; the player gets a
+                    // new one of the same kind.
+                    gObjectFactory->requestNewDefaultItem(playerInventory, item->getItemFamily(), item->getItemType(), playerInventory->getId(), 99, glm::vec3(), "");
+
+                    // Remove it from the corpse: for the watching players, from
+                    // the inventory, and from the world.
+                    gContainerManager->destroyObjectToRegisteredPlayers(inventory, item->getId(), true);
+                    // The corpse's loot window sends its items without
+                    // registering the player to the corpse, so the looter
+                    // is told separately.
+                    if (!inventory->checkRegisteredWatchers(playerObject))
+                    {
+                        gMessageLib->sendDestroyObject(item->getId(), playerObject);
+                    }
+                    inventory->removeObject(item->getId());
+                    gWorldManager->destroyObject(item);
+
+                    lootedItems++;
                 }
 
                 // This is used as "have we lotted anything?"

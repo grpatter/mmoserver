@@ -56,6 +56,8 @@ Object::Object()
     , mSubZoneId(0)
     , mTypeOptions(0)
     , mDataTransformCounter(0)
+    , mCapacity(0)	// was never set for resource containers: random, so
+                    // some were "too bulky" for a factory hopper (#36)
     , zmapCellID(0xffffffff)
 {
     mDirection = glm::quat();
@@ -78,6 +80,8 @@ Object::Object(uint64 id,uint64 parentId,BString model,ObjectType type)
     , mSubZoneId(0)
     , mTypeOptions(0)
     , mDataTransformCounter(0)
+    , mCapacity(0)	// was never set for resource containers: random, so
+                    // some were "too bulky" for a factory hopper (#36)
     , zmapCellID(0xffffffff)
 {
     mObjectController.setObject(this);
@@ -125,18 +129,18 @@ glm::vec3 Object::getWorldPosition() const
         return mPosition;
     }
 
-    // Get the length of the object's vector inside the root parent (generally a building).
-    float length = glm::length(mPosition);
+    // A position in a building's cells is in the building's own coordinates
+    // (its layout's), turned by the building's rotation. The static
+    // buildings' rotations had two of their parts swapped (migration 120;
+    // KNOWN_ISSUES #5c), which the formula here used to undo for half of
+    // them; now a plain rotation, as for every other object.
+    return root_parent->mPosition + glm::normalize(root_parent->mDirection) * mPosition;
+}
 
-    // Determine the translation angle.
-    float theta = glm::angle(root_parent->mDirection) - glm::atan(mPosition.x, mPosition.z);
-
-    // Calculate and return the object's position relative to root parent's position in the world.
-    return glm::vec3(
-               root_parent->mPosition.x + (sin(theta) * length),
-               root_parent->mPosition.y + mPosition.y,
-               root_parent->mPosition.z - (cos(theta) * length)
-           );
+// The reverse: a world position in a building's own coordinates.
+glm::vec3 Object::toBuildingCoordinates(const Object* building, const glm::vec3& world)
+{
+    return glm::inverse(glm::normalize(building->mDirection)) * (world - building->mPosition);
 }
 
 //=============================================================================
@@ -364,16 +368,11 @@ void Object::setAttributeIncDB(BString key,std::string value)
         return;
     }
 
-    int8 sql[512],*sqlPointer,restStr[128];
-//	int8 sql[1024]
-    sprintf(sql,"UPDATE %s.item_attributes SET value='",gWorldManager->getDatabase()->galaxy());
-
-    sqlPointer = sql + strlen(sql);
-    sqlPointer += gWorldManager->getDatabase()->escapeString(sqlPointer,value.c_str(),value.length());
-    sprintf(restStr,"'WHERE item_id=%" PRIu64 " AND attribute_id=%u",this->getId(),attributeID);
-    strcat(sql,restStr);
-
-    gWorldManager->getDatabase()->executeSqlAsync(0,0,sql);
+    Database* db = gWorldManager->getDatabase();
+    db->executePreparedAsync(0, 0,
+        std::string("UPDATE ") + db->galaxy() + ".item_attributes SET value=? WHERE item_id=" + std::to_string(this->getId())
+            + " AND attribute_id=" + std::to_string(attributeID),
+        {value});
 
 }
 
@@ -407,16 +406,11 @@ void Object::addAttributeIncDB(BString key,std::string value)
         DLOG(INFO) << "Object::addAttribute DB: no such attribute in the attribute table : " << key.getAnsi();
         return;
     }
-    int8 sql[512],*sqlPointer,restStr[128];
-
-    sprintf(sql,"INSERT INTO %s.item_attributes VALUES(%" PRIu64 ",%u,'",gWorldManager->getDatabase()->galaxy(),this->getId(),attributeID);
-
-    sqlPointer = sql + strlen(sql);
-    sqlPointer += gWorldManager->getDatabase()->escapeString(sqlPointer,value.c_str(),value.length());
-    sprintf(restStr,"',%u,0)",static_cast<uint32>(this->getAttributeMap()->size()));
-    strcat(sql,restStr);
-
-    gWorldManager->getDatabase()->executeSqlAsync(0,0,sql);
+    Database* db = gWorldManager->getDatabase();
+    db->executePreparedAsync(0, 0,
+        std::string("INSERT INTO ") + db->galaxy() + ".item_attributes VALUES(" + std::to_string(this->getId()) + ", "
+            + std::to_string(attributeID) + ", ?, " + std::to_string(static_cast<uint32>(this->getAttributeMap()->size())) + ", 0)",
+        {value});
 }
 
 //=============================================================================
@@ -427,6 +421,25 @@ bool Object::hasAttribute(BString key) const
         return(true);
 
     return(false);
+}
+
+//=============================================================================
+
+void Object::removeAttributeIncDB(BString key)
+{
+    const uint32 crc = key.getCrc();
+    AttributeMap::iterator it = mAttributeMap.find(crc);
+    if(it == mAttributeMap.end())
+        return;
+    mAttributeMap.erase(it);
+    mAttributeOrderList.remove(crc);
+
+    uint32 attributeID = gWorldManager->getAttributeId(crc);
+    if(!attributeID)
+        return;
+    Database* db = gWorldManager->getDatabase();
+    db->executeSqlAsync(0, 0, "DELETE FROM %s.item_attributes WHERE item_id=%" PRIu64 " AND attribute_id=%u",
+        db->galaxy(), this->getId(), attributeID);
 }
 
 //=============================================================================
@@ -470,16 +483,11 @@ void Object::setInternalAttributeIncDB(BString key,std::string value)
         return;
     }
 
-    int8 sql[512],*sqlPointer,restStr[128];
-//	int8 sql[1024]
-    sprintf(sql,"UPDATE %s.item_attributes SET value='",gWorldManager->getDatabase()->galaxy());
-
-    sqlPointer = sql + strlen(sql);
-    sqlPointer += gWorldManager->getDatabase()->escapeString(sqlPointer,value.c_str(),value.length());
-    sprintf(restStr,"'WHERE item_id=%" PRIu64 " AND attribute_id=%u",this->getId(),attributeID);
-    strcat(sql,restStr);
-
-    gWorldManager->getDatabase()->executeSqlAsync(0,0,sql);
+    Database* db = gWorldManager->getDatabase();
+    db->executePreparedAsync(0, 0,
+        std::string("UPDATE ") + db->galaxy() + ".item_attributes SET value=? WHERE item_id=" + std::to_string(this->getId())
+            + " AND attribute_id=" + std::to_string(attributeID),
+        {value});
 
 }
 
@@ -515,16 +523,11 @@ void Object::addInternalAttributeIncDB(BString key,std::string value)
         DLOG(INFO) << "Object::addAttribute DB: no such attribute in the attribute table : " << key.getAnsi();
         return;
     }
-    int8 sql[512],*sqlPointer,restStr[128];
-//	int8 sql[1024]
-    sprintf(sql,"INSERT INTO %s.item_attributes VALUES(%" PRIu64 ",%u,'",gWorldManager->getDatabase()->galaxy() ,this->getId(), attributeID);
-
-    sqlPointer = sql + strlen(sql);
-    sqlPointer += gWorldManager->getDatabase()->escapeString(sqlPointer, value.c_str(), value.length());
-    sprintf(restStr,"',%u,0)",static_cast<uint32>(this->mInternalAttributeMap.size()));
-    strcat(sql,restStr);
-
-    gWorldManager->getDatabase()->executeSqlAsync(0, 0, sql);
+    Database* db = gWorldManager->getDatabase();
+    db->executePreparedAsync(0, 0,
+        std::string("INSERT INTO ") + db->galaxy() + ".item_attributes VALUES(" + std::to_string(this->getId()) + ", "
+            + std::to_string(attributeID) + ", ?, " + std::to_string(static_cast<uint32>(this->mInternalAttributeMap.size())) + ", 0)",
+        {value});
 }
 
 

@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 ---------------------------------------------------------------------------------------
 */
 
+#include "Faction.h"
 #include "NpcManager.h"
 #include "AttackableCreature.h"
 #include "CombatManager.h"
@@ -46,6 +47,10 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "Utils/rand.h"
 
 #include <cassert>
+#include <cmath>
+#include <sstream>
+
+#include <cppconn/resultset.h>
 
 //=============================================================================
 
@@ -201,6 +206,67 @@ void NpcManager::handleObjectReady(Object* object)
 //=============================================================================================================================
 void NpcManager::loadLairs(void)
 {
+    // The planet's cities first: random lairs keep to a distance from them
+    // (docs/SPAWNS.md). A city's area is a circle (width 0, height its
+    // diameter) or a rectangle; the larger side gives its radius.
+    std::stringstream sql;
+    sql << "SELECT r.x, r.z, GREATEST(r.width, r.height) / 2, c.city_name FROM " << mDatabase->galaxy() << ".cities c INNER JOIN "
+        << mDatabase->galaxy() << ".planet_regions r ON (r.region_id = c.city_region) WHERE c.planet_id = " << gWorldManager->getZoneId();
+    mDatabase->executeAsyncSql(sql, [this] (DatabaseResult* result) {
+        if(result && result->getResultSet())
+        {
+            std::unique_ptr<sql::ResultSet>& rows = result->getResultSet();
+            while(rows->next())
+            {
+                CityCircle city;
+                city.x = static_cast<float>(rows->getDouble(1));
+                city.z = static_cast<float>(rows->getDouble(2));
+                city.radius = static_cast<float>(rows->getDouble(3));
+                city.name = rows->getString(4);
+                mCities.push_back(city);
+            }
+        }
+        LOG(INFO) << "Lairs: " << mCities.size() << " cities to keep their distance from";
+        _loadLairRows();
+    });
+}
+
+float NpcManager::distanceToNearestCity(const glm::vec3& position) const
+{
+    float nearest = 1.0e9f;
+    for(const CityCircle& city : mCities)
+    {
+        float dx = position.x - city.x;
+        float dz = position.z - city.z;
+        float distance = std::sqrt(dx * dx + dz * dz) - city.radius;
+        if(distance < nearest)
+        {
+            nearest = distance;
+        }
+    }
+    return nearest;
+}
+
+std::string NpcManager::nearestCityName(const glm::vec3& position, float within) const
+{
+    const CityCircle* nearest = NULL;
+    float best = within;
+    for(const CityCircle& city : mCities)
+    {
+        float dx = position.x - city.x;
+        float dz = position.z - city.z;
+        float distance = std::sqrt(dx * dx + dz * dz) - city.radius;
+        if(distance <= best)
+        {
+            best = distance;
+            nearest = &city;
+        }
+    }
+    return nearest ? nearest->name : std::string();
+}
+
+void NpcManager::_loadLairRows(void)
+{
     //load lair and creature spawn, and optionally heightmaps cache.
     // NpcFamily_NaturalLairs
 
@@ -306,8 +372,7 @@ bool NpcManager::_verifyCombatState(CreatureObject* attacker, uint64 defenderId)
 		if (PlayerObject* defenderPlayer = dynamic_cast<PlayerObject*>(defender))
 		{
 			// also return, if our target is incapacitated or dead
-			if(!playerAttacker->checkDuelList(defenderPlayer) || !defenderPlayer->checkDuelList(playerAttacker)
-			|| defenderPlayer == playerAttacker)
+			if(!playersMayFight(playerAttacker, defenderPlayer))
 			{
 				return(false);
 			}
@@ -403,6 +468,12 @@ bool NpcManager::_verifyCombatState(CreatureObject* attacker, uint64 defenderId)
 	}
 	else if (AttackableCreature* attackerNpc = dynamic_cast<AttackableCreature*>(attacker))
 	{
+		// The dead don't attack (KNOWN_ISSUES #5i).
+		if (attackerNpc->isDead() || attackerNpc->isIncapacitated())
+		{
+			return(false);
+		}
+
 		// make sure we got both objects
 		if (attackerNpc && defender)
 		{
@@ -490,15 +561,16 @@ bool NpcManager::_verifyCombatState(CreatureObject* attacker, uint64 defenderId)
 			}
 			else if (dynamic_cast<AttackableCreature*>(defender))
 			{
-				// The target (defender) is a npc. Kill him!
-				// Here I think some validation would be great, don't wanna kill you piket-brother?
+				// The target (defender) is another npc: a battle (lair_enemies).
+				// It used the player branch's pointer, null here, and would have
+				// crashed the zone at the first npc-on-npc attack.
 
-				if (defenderPlayer->isIncapacitated())
+				if (defender->isIncapacitated())
 				{
 					// gMessageLib->sendSystemMessage(playerAttacker,L"","base_player","prose_target_incap");
 					return(false);
 				}
-				else if(defenderPlayer->isDead())
+				else if(defender->isDead())
 				{
 					return(false);
 				}
@@ -511,24 +583,24 @@ bool NpcManager::_verifyCombatState(CreatureObject* attacker, uint64 defenderId)
 				}
 
 				// put our target in combat state
-				if (!defenderPlayer->states.checkState(CreatureState_Combat))
+				if (!defender->states.checkState(CreatureState_Combat))
 				{
-					gStateManager.setCurrentActionState(defenderPlayer,CreatureState_Combat);
-                    gStateManager.setCurrentActionState(defenderPlayer,CreatureState_CombatAttitudeNormal);
+					gStateManager.setCurrentActionState(defender,CreatureState_Combat);
+                    gStateManager.setCurrentActionState(defender,CreatureState_CombatAttitudeNormal);
 				}
 
 				// update our defender list
-				if (!attackerNpc->checkDefenderList(defenderPlayer->getId()))
+				if (!attackerNpc->checkDefenderList(defender->getId()))
 				{
-					attackerNpc->addDefender(defenderPlayer->getId());
-					gMessageLib->sendDefenderUpdate(attackerNpc,1,attackerNpc->getDefenders()->size() - 1,defenderPlayer->getId());
+					attackerNpc->addDefender(defender->getId());
+					gMessageLib->sendDefenderUpdate(attackerNpc,1,attackerNpc->getDefenders()->size() - 1,defender->getId());
 				}
 
 				// update our targets defender list
-				if (!defenderPlayer->checkDefenderList(attackerNpc->getId()))
+				if (!defender->checkDefenderList(attackerNpc->getId()))
 				{
-					defenderPlayer->addDefender(attackerNpc->getId());
-					gMessageLib->sendDefenderUpdate(defenderPlayer,1,defenderPlayer->getDefenders()->size() - 1, attackerNpc->getId());
+					defender->addDefender(attackerNpc->getId());
+					gMessageLib->sendDefenderUpdate(defender,1,defender->getDefenders()->size() - 1, attackerNpc->getId());
 				}
 			}
 			return(true);
@@ -569,105 +641,51 @@ bool NpcManager::handleAttack(CreatureObject *attacker, uint64 targetId) // , Ob
 // uint8 CombatManager::_executeAttack(CreatureObject* attacker,CreatureObject* defender,ObjectControllerCmdProperties *cmdProperties,Weapon* weapon)
 uint8 NpcManager::_executeAttack(CreatureObject* attacker,CreatureObject* defender,Weapon* weapon)
 {
-    uint8	randomHitPool			= 100;
-    //uint8	randomPoolHitChance		= 100;
-    //uint8	stateApplied			= 0;
     int32	multipliedDamage		= 0;
     BString	combatSpam				= "melee";
 
-    // first see if we actually hit our target
-    // uint8 attackResult = _hitCheck(attacker,defender,cmdProperties,weapon);
-    uint8 attackResult = _hitCheck(attacker,defender,weapon);
+    AttackableCreature* attackerNpc = dynamic_cast<AttackableCreature*>(attacker);
+    if (!attackerNpc)
+    {
+        return 0;
+    }
+
+    // The combat rules (data/script/combat/rules.lua) decide the outcome.
+    // A creature's damage is its own, not its weapon's.
+    CombatAttack attack;
+    attack.attacker = gCombatManager->buildSide(attacker);
+    attack.defender = gCombatManager->buildSide(defender);
+    attack.weapon.group = "unarmed";
+    if (weapon)
+    {
+        attack.weapon = gCombatManager->buildWeapon(weapon);
+        attack.weapon.zeroMod = attack.weapon.midMod = attack.weapon.maxMod = 0;
+    }
+    attack.weapon.damageType = "kinetic";
+    attack.weapon.minDamage = static_cast<float>(attackerNpc->getMinDamage());
+    attack.weapon.maxDamage = static_cast<float>(attackerNpc->getMaxDamage());
+    attack.distance = glm::distance(attacker->getWorldPosition(), defender->getWorldPosition());
+
+    CombatOutcome outcome = gCombatManager->rules().attack(attack);
+    if (!outcome.ok)
+    {
+        // No rules: the old ones, two hits in three, a random pool.
+        outcome.hit = (gRandom->getRand() % 3) != 0;
+        int32 range = attackerNpc->getMaxDamage() - attackerNpc->getMinDamage() + 1;
+        outcome.damage = attackerNpc->getMinDamage() + gRandom->getRand() % (range > 0 ? range : 1);
+        static const char* kPools[] = { "health", "action", "mind" };
+        outcome.pool = kPools[gRandom->getRand() % 3];
+    }
+
+    // 0 hit, 1 miss: what the fly text and the combat spam below expect.
+    uint8 attackResult = outcome.hit ? 0 : 1;
 
     // only proceed, if so
     if (!attackResult)
     {
-        // TODO: retrieve from weapon
-        AttackableCreature* attackerNpc = dynamic_cast<AttackableCreature*>(attacker);
-        if (!attackerNpc)
-        {
-            return 0;
-        }
-
-        int32 baseMinDamage	= attackerNpc->getMinDamage();
-        int32 baseMaxDamage	= attackerNpc->getMaxDamage();
-
-        int32 baseDamage	= -((gRandom->getRand()%(baseMaxDamage - baseMinDamage)) + baseMinDamage);
-
-        // apply damage multiplier
-        /*
-        if(cmdProperties->mDamageMultiplier)
-        {
-        	multipliedDamage = baseDamage * cmdProperties->mDamageMultiplier;
-        }
-        else
-        {
-        	multipliedDamage = baseDamage;
-        }
-        */
-        multipliedDamage = baseDamage;
-
-        // mitigation
-        // multipliedDamage = _mitigateDamage(attacker,defender,cmdProperties,multipliedDamage,weapon);
-
-        // state effects
-        // stateApplied = _tryStateEffects(attacker,defender,cmdProperties,weapon);
-
-        // ham damage
-        // if no target pool set, pick a random one
-        // if (!cmdProperties->mHealthHitChance && !cmdProperties->mActionHitChance && !cmdProperties->mMindHitChance)
-        {
-            switch(gRandom->getRand()%3)
-            {
-            case 0:
-                randomHitPool = HamBar_Health;
-                break;
-            case 1:
-                randomHitPool = HamBar_Action;
-                break;
-            case 2:
-                randomHitPool = HamBar_Mind;
-                break;
-
-            default:
-                randomHitPool = 0;
-                break;
-            }
-        }
-
-        if (defender->getCreoGroup() != CreoGroup_AttackableObject)
-        {
-            // random pool attack
-            if(randomHitPool != 100)
-            {
-                defender->getHam()->updatePropertyValue(randomHitPool,HamProperty_CurrentHitpoints,multipliedDamage,true);
-            }
-            // direct pool attack
-            /*
-            else
-            {
-            	// health hit
-            	if(cmdProperties->mHealthHitChance)
-            	{
-            		defender->getHam()->updatePropertyValue(HamBar_Health,HamProperty_CurrentHitpoints,multipliedDamage,true);
-            	}
-            	// action hit
-            	else if(cmdProperties->mActionHitChance)
-            	{
-            		defender->getHam()->updatePropertyValue(HamBar_Action,HamProperty_CurrentHitpoints,multipliedDamage,true);
-            	}
-            	// mind hit
-            	else if(cmdProperties->mMindHitChance)
-            	{
-            		defender->getHam()->updatePropertyValue(HamBar_Mind,HamProperty_CurrentHitpoints,multipliedDamage,true);
-            	}
-            }
-            */
-        }
-        else
-        {
-            defender->getHam()->updateSingleHam(multipliedDamage, true);
-        }
+        multipliedDamage = -outcome.damage;
+        gCombatManager->applyDamage(defender, outcome.pool, outcome.damage);
+        gCombatManager->applyWounds(defender, outcome);
         /*
         if (defender->isIncapacitated())
         {
@@ -733,7 +751,9 @@ uint8 NpcManager::_executeAttack(CreatureObject* attacker,CreatureObject* defend
     {
         // This is just a temp fix, we need to solve how to differ creatures from human npc's.
         uint32 animCrc;
-        if (gWorldConfig->isTutorial())
+        // A humanoid NPC (creature_humanoid) attacks as a person does with
+        // its weapon, not with a creature's attack (docs/SPAWNS.md).
+        if (gWorldConfig->isTutorial() || attackerNpc->hasInternalAttribute("creature_humanoid"))
         {
             animCrc = gCombatManager->getDefaultAttackAnimation(weapon->getGroup());
         }
@@ -834,8 +854,16 @@ uint8 NpcManager::_executeAttack(CreatureObject* attacker,CreatureObject* defend
     // default attack
     // if(cmdProperties->mCmdCrc == 0xa8fef90a)
     {
-        // combatSpam = gCombatManager->getDefaultSpam(weapon->getGroup());
-        combatSpam = "creature";
+        // A humanoid NPC's spam is its weapon's, as a player's ("shoots at
+        // you and hits"); a creature's is the creature one.
+        if (weapon && attackerNpc->hasInternalAttribute("creature_humanoid"))
+        {
+            combatSpam = gCombatManager->getDefaultSpam(weapon->getGroup());
+        }
+        else
+        {
+            combatSpam = "creature";
+        }
     }
     // special attack
     /*
@@ -873,45 +901,3 @@ uint8 NpcManager::_executeAttack(CreatureObject* attacker,CreatureObject* defend
 
     return(0);
 }
-
-
-
-//======================================================================================================================
-//
-// see if the attack hits, misses, is blocked or evaded
-//
-
-// uint8 NpcManager::_hitCheck(CreatureObject* attacker,CreatureObject* defender,ObjectControllerCmdProperties *cmdProperties,Weapon* weapon)
-uint8 NpcManager::_hitCheck(CreatureObject* attacker,CreatureObject* defender,Weapon* weapon)
-{
-    // TODO
-    // If the defender is a static object, like lair or debis, it can't counterattack, block or evade.
-    uint8 hit = 0;
-    if (defender->getCreoGroup() == CreoGroup_AttackableObject)
-    {
-        // Note that a return of 0 is a hit, return of 1 is a miss.
-        hit = gRandom->getRand()%4;	// 75% chance for a hit, 25% chance for a miss. That sounds fair when hittin a static object,
-        if (hit > 1)
-        {
-            // This is a "hit".
-            hit = 0;
-        }
-    }
-    else
-    {
-        // It's a "normal" npc or player
-
-        // return(gRandom->getRand()%5);
-        // Adjusting the hit chance, when testing.
-        // hit = gRandom->getRand()%9;	// 66% chance for a hit, 33% chance for the rest (miss, block, counterattck and evade)
-        hit = gRandom->getRand()%12;	// 75% chance for a hit, 25% chance for the rest (miss, block, counterattck and evade)
-        if (hit > 4)
-        {
-            // This is a "hit".
-            hit = 0;
-        }
-    }
-    return(hit);
-}
-
-

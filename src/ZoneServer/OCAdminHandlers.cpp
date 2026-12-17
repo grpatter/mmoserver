@@ -25,16 +25,24 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 ---------------------------------------------------------------------------------------
 */
 #include "AdminManager.h"
+#include "CombatManager.h"
+#include "NPCObject.h"
+#include "Weapon.h"
 #include "ObjectController.h"
 #include "ObjectControllerCommandMap.h"
 #include "PlayerObject.h"
 #include "WorldManager.h"
 #include "ZoneOpcodes.h"
 #include "ZoneServer.h"
+#include "DatabaseManager/Database.h"
 #include "MessageLib/MessageLib.h"
 #include "NetworkManager/Message.h"
 #include "NetworkManager/MessageFactory.h"
 #include "Utils/utils.h"
+#include "Utils/logger.h"
+
+#include <cstdio>
+#include <string>
 
 //=============================================================================================================================
 //
@@ -82,7 +90,7 @@ void ObjectController::_handleAdminWarpSelf(uint64 targetId,Message* message,Obj
 
     message->getStringUnicode16(dataStr);
 
-    int32 elementCount = swscanf(dataStr.getUnicode16(),L"%i %i %s",&x,&z,planet.getAnsi());
+    int32 elementCount = swscanf(dataStr.getUnicode16().c_str(),L"%i %i %s",&x,&z,planet.getAnsi());
 
     switch(elementCount)
     {
@@ -134,6 +142,110 @@ void ObjectController::_handleAdminWarpSelf(uint64 targetId,Message* message,Obj
     gMessageLib->SendSystemMessage(L"Error parsing parameters.", player);
 }
 
+
+//======================================================================================================================
+//
+// kill: a CSR kills the creature or NPC targeted (testing). The kill goes
+// the usual way, as a hit from the CSR: the creature dies, its lair hears
+// of it (waves) and its loot is the CSR's.
+//
+
+void ObjectController::_handleAdminKill(uint64 targetId,Message* message,ObjectControllerCmdProperties* cmdProperties)
+{
+    PlayerObject* player = dynamic_cast<PlayerObject*>(mObject);
+    if (!player)
+    {
+        return;
+    }
+    if (!player->getCsrTag())
+    {
+        gMessageLib->SendSystemMessage(L"Only CSR accounts can use /kill.", player);
+        return;
+    }
+    if (!targetId)
+    {
+        targetId = player->getTargetId();
+    }
+    CreatureObject* target = dynamic_cast<CreatureObject*>(gWorldManager->getObjectById(targetId));
+    if (!target || target == player || dynamic_cast<PlayerObject*>(target))
+    {
+        gMessageLib->SendSystemMessage(L"[SYNTAX] /kill with a creature or NPC targeted.", player);
+        return;
+    }
+    if (target->isDead())
+    {
+        return;
+    }
+
+    int32 health = target->getHam()->mHealth.getCurrentHitPoints();
+    if (NPCObject* npc = dynamic_cast<NPCObject*>(target))
+    {
+        npc->updateDamage(player->getId(), player->getGroupId(), WeaponGroup_Unarmed, health, player->states.getPosture(),
+                          glm::distance(target->mPosition, player->mPosition));
+    }
+    // Twice: a creature knocked out by the first goes down for good.
+    gCombatManager->applyDamage(target, "health", health + 1);
+    if (!target->isDead())
+    {
+        gCombatManager->applyDamage(target, "health", target->getHam()->mHealth.getMaxHitPoints() + 1);
+    }
+    if (target->isDead())
+    {
+        gMessageLib->SendSystemMessage(::common::OutOfBand("base_player", "killer_target_dead"), player, true);
+    }
+    else
+    {
+        gMessageLib->SendSystemMessage(L"/kill: the target did not die.", player);
+    }
+}
+
+//=============================================================================================================================
+//
+// setGodMode <level>: a CSR's god mode (character_csr_flags.god_level).
+// Above 0 the client shows GOD MODE, the character takes no damage and NPCs
+// don't attack it first; 0 turns it off. No level: says the current one.
+//
+
+void ObjectController::_handleSetGodMode(uint64 targetId,Message* message,ObjectControllerCmdProperties* cmdProperties)
+{
+    PlayerObject* player = dynamic_cast<PlayerObject*>(mObject);
+    if (!player)
+    {
+        return;
+    }
+    if (!player->getCsrTag())
+    {
+        gMessageLib->SendSystemMessage(L"Only CSR accounts can use /setGodMode.", player);
+        return;
+    }
+    BString args;
+    message->getStringUnicode16(args);
+    int level = -1;
+    if (args.getLength())
+    {
+        args.convert(BSTRType_ANSI);
+        if (sscanf(args.getAnsi(), "%d", &level) != 1 || level < 0 || level > 255)
+        {
+            gMessageLib->SendSystemMessage(L"[SYNTAX] /setGodMode <level> (0 turns god mode off).", player);
+            return;
+        }
+    }
+    if (level < 0)
+    {
+        gMessageLib->SendSystemMessage(std::wstring(L"God mode level ") + std::to_wstring(player->getGodLevel()) +
+                                       (player->isGod() ? L" (on)." : L" (off)."), player);
+        return;
+    }
+    player->setGodLevel(static_cast<uint8>(level));
+    mDatabase->executeSqlAsync(0, 0, "INSERT INTO %s.character_csr_flags (character_id, god_level) VALUES (%" PRIu64 ", %u)"
+                               " ON DUPLICATE KEY UPDATE god_level = VALUES(god_level)",
+                               mDatabase->galaxy(), player->getId(), static_cast<uint32>(level));
+    // The client's GOD MODE label follows the CSR tag it was sent.
+    gMessageLib->sendBaselinesPLAY_6(player, player);
+    gMessageLib->SendSystemMessage(level ? std::wstring(L"God mode on, level ") + std::to_wstring(level) + L"."
+                                         : std::wstring(L"God mode off."), player);
+    LOG(INFO) << "CSR " << player->getId() << " set god mode level " << level;
+}
 
 //=============================================================================================================================
 //
@@ -204,17 +316,14 @@ void ObjectController::_handleAdminSysMsg(uint64 targetId,Message* message,Objec
                 ansiData.setLength(dataStr.getLength());
                 dataStr.substring(ansiData,static_cast<uint16>(index), dataStr.getLength());
 
-                // Now ADD a proper spelled command. It HAS to match the crc.
-                char* newCommandString = new char[adminCommands[commandIndex].command.getLength() + ansiData.getLength() + 1];
-                sprintf(newCommandString,"%s %s", adminCommands[commandIndex].command.getAnsi(), ansiData.getAnsi());
-
-                // Execute the command.
+                // Execute the command under its proper name (it HAS to match
+                // the crc), with the arguments only, as the client sends them
+                // when the command is typed directly.
                 BString opcodeStr(adminCommands[commandIndex].command);
                 opcodeStr.toLower();
 
-				std::string stdnewCommandString(newCommandString);
+				std::string stdnewCommandString(ansiData.getAnsi());
 				std::wstring wstdnewCommandString(stdnewCommandString.begin(), stdnewCommandString.end());
-				delete[] newCommandString;
 
                 // Now let's parse it BACK to objectcontroller, so we can continue to maintain access rights control as initial designed.
                 gMessageFactory->StartMessage();
@@ -267,8 +376,9 @@ void ObjectController::_handleBroadcast(uint64 targetId, Message* message, Objec
     message->getStringUnicode16(msgString);
     msgString.convert(BSTRType_ANSI);
 
-    // Remove current command and leadig white space.
-    msgString = skipToNextField(msgString);
+    // The client sends the arguments only, without the command's name (and
+    // /admin_sys_msg passes them on the same way): drop leading white space.
+    msgString = removeWhiteSpace(msgString);
 
     BString feedback(this->handleBroadcast(msgString));
     sprintf(rawData,"%s: [%s]", cmdProperties->mCommandStr.getAnsi(), feedback.getAnsi());
@@ -326,9 +436,9 @@ void ObjectController::_handleBroadcastPlanet(uint64 targetId, Message* message,
     message->getStringUnicode16(msgString);
     msgString.convert(BSTRType_ANSI);
 
-    // Remove current command and leadig white space.
-    // msgString = skipToNextField(msgString);
-    msgString = skipToNextField(msgString);
+    // The client sends the arguments only, without the command's name (and
+    // /admin_sys_msg passes them on the same way): drop leading white space.
+    msgString = removeWhiteSpace(msgString);
 
     BString feedback = this->handleBroadcastPlanet(msgString);
     sprintf(rawData,"%s: [%s]", cmdProperties->mCommandStr.getAnsi(), feedback.getAnsi());
@@ -407,8 +517,9 @@ void ObjectController::_handleBroadcastGalaxy(uint64 targetId, Message* message,
     message->getStringUnicode16(msgString);
     msgString.convert(BSTRType_ANSI);
 
-    // Remove current command and leadig white space.
-    msgString = skipToNextField(msgString);
+    // The client sends the arguments only, without the command's name (and
+    // /admin_sys_msg passes them on the same way): drop leading white space.
+    msgString = removeWhiteSpace(msgString);
 
     BString feedback = this->handleBroadcastGalaxy(msgString);
     sprintf(rawData,"%s: [%s]", cmdProperties->mCommandStr.getAnsi(), feedback.getAnsi());
@@ -468,8 +579,9 @@ void ObjectController::_handleShutdownGalaxy(uint64 targetId, Message* message, 
     message->getStringUnicode16(msgString);
     msgString.convert(BSTRType_ANSI);
 
-    // Remove current command and leadig white space.
-    msgString = skipToNextField(msgString);
+    // The client sends the arguments only, without the command's name (and
+    // /admin_sys_msg passes them on the same way): drop leading white space.
+    msgString = removeWhiteSpace(msgString);
 
     BString feedback = this->handleShutdownGalaxy(msgString);
     sprintf(rawData,"%s: [%s]", cmdProperties->mCommandStr.getAnsi(), feedback.getAnsi());
@@ -551,8 +663,9 @@ void ObjectController::_handleCancelShutdownGalaxy(uint64 targetId, Message* mes
     message->getStringUnicode16(msgString);
     msgString.convert(BSTRType_ANSI);
 
-    // Remove current command and leadig white space.
-    msgString = skipToNextField(msgString);
+    // The client sends the arguments only, without the command's name (and
+    // /admin_sys_msg passes them on the same way): drop leading white space.
+    msgString = removeWhiteSpace(msgString);
 
     BString feedback = this->handleCancelShutdownGalaxy(msgString);
     sprintf(rawData,"%s: [%s]", cmdProperties->mCommandStr.getAnsi(), feedback.getAnsi());

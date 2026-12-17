@@ -1,4 +1,8 @@
 include(MMOServerLibrary)
 
 AddMMOServerLibrary(Utils)
-TARGET_LINK_LIBRARIES(Utils "-lrt -lpthread")
+
+# clock.cpp uses the Windows multimedia timer (timeGetTime, timeBeginPeriod).
+if(WIN32)
+    target_link_libraries(Utils PUBLIC winmm)
+endif()

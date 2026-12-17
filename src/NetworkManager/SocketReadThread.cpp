@@ -43,13 +43,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include <boost/thread/thread.hpp>
 
-#if defined(__GNUC__)
-// GCC implements tr1 in the <tr1/*> headers. This does not conform to the TR1
-// spec, which requires the header without the tr1/ prefix.
-#include <tr1/functional>
-#else
 #include <functional>
-#endif
 
 #if defined(_MSC_VER)
 #ifndef _WINSOCK2API_
@@ -111,7 +105,7 @@ SocketReadThread::SocketReadThread(SOCKET socket, SocketWriteThread* writeThread
     mDecompressPacket = mPacketFactory->CreatePacket();
 
     // start our thread
-    boost::thread t(std::tr1::bind(&SocketReadThread::run, this));
+    boost::thread t(std::bind(&SocketReadThread::run, this));
     mThread = boost::move(t);
 
 #ifdef _WIN32
@@ -189,9 +183,13 @@ void SocketReadThread::run(void)
         // Build a new fd_set structure
         FD_SET(mSocket, &socketSet);
 
-        // We're going to block for 250ms.
+        // Wait up to 10 ms for a packet (select returns as soon as one
+        // arrives). This was 250 microseconds, under a comment saying 250 ms:
+        // about 4,000 wake-ups a second per socket with nothing to read,
+        // most of an idle server's CPU, all of it kernel time
+        // (KNOWN_ISSUES #40).
         tv.tv_sec   = 0;
-        tv.tv_usec  = 500;
+        tv.tv_usec  = 10000;
 
         count = select(mSocket+1, &socketSet, 0, 0, &tv);
 
@@ -444,8 +442,7 @@ void SocketReadThread::run(void)
             }
         }
 
-       boost::this_thread::sleep(boost::posix_time::microseconds(10));
-      //  usleep(2000);
+        boost::this_thread::sleep(boost::posix_time::microseconds(10));
     }
 
     // Shutdown internally

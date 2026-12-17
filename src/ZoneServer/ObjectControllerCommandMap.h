@@ -32,11 +32,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include <functional>
 #include <map>
 
-#ifdef _MSC_VER
-#include <functional>  // NOLINT
-#else
-#include <tr1/functional>  // NOLINT
-#endif
+#include <functional>
 
 #include "Utils/typedefs.h"
 #include "ScriptEngine/ScriptEventListener.h"
@@ -159,6 +155,23 @@ public:
     float	mExtendedRange;
     float	mDamageMultiplier;
     float	mDelayMultiplier;
+    // specials (migration 010, An Empire Divided pp. 76-83)
+    int32	mAccuracyBonus = 0;
+    float	mHealthCostMultiplier = 0;
+    float	mActionCostMultiplier = 0;
+    float	mMindCostMultiplier = 0;
+    float	mPostureUpChance = 0;
+    float	mStunDuration = 0;
+    float	mDizzyDuration = 0;
+    float	mBlindDuration = 0;
+    // A special's reach (migration 012): "single", "area" (radius around the
+    // attacker) or "cone" (towards the target); length 0 = the weapon's max
+    // range; width = a cone's width at its far end. And the posture the
+    // attacker ends in ("prone", "kneeling", "standing"), empty if unchanged.
+    BString	mAreaShape;
+    float	mAreaLength = 0;
+    float	mAreaWidth = 0;
+    BString	mAttackerEndPosture;
 };
 
 //======================================================================================================================

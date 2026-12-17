@@ -26,6 +26,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "PlayerObject.h"
+#include "FactionManager.h"
+#include "Common/FactionRules.h"
+
+#include <algorithm>
+#include "CombatManager.h"
 #include "Badge.h"
 #include "Bank.h"
 #include "Buff.h"
@@ -58,6 +63,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "UIPlayerSelectBox.h"
 #include "UICloneSelectListBox.h"
 #include "VehicleController.h"
+#include "Weapon.h"
 #include "WorldConfig.h"
 #include "WorldManager.h"
 #include "ZoneOpcodes.h"
@@ -911,6 +917,38 @@ void PlayerObject::prepareSchematicIds()
 
         ++skillIt;
     }
+
+    for(uint64 id : mMissionSchematicIds)
+    {
+        if(!checkSchematicId(id))
+        {
+            mSchematicIdList.push_back(id);
+        }
+    }
+}
+
+//=============================================================================
+
+void PlayerObject::addMissionSchematic(uint64 id)
+{
+    mMissionSchematicIds.push_back(id);
+    prepareSchematicIds();
+    gMessageLib->sendSchematicDeltasPLAY_9(this);
+}
+
+//=============================================================================
+
+void PlayerObject::removeMissionSchematic(uint64 id)
+{
+    // One copy per mission: two missions for the same part lend it twice.
+    auto it = std::find(mMissionSchematicIds.begin(), mMissionSchematicIds.end(), id);
+    if(it == mMissionSchematicIds.end())
+    {
+        return;
+    }
+    mMissionSchematicIds.erase(it);
+    prepareSchematicIds();
+    gMessageLib->sendSchematicDeltasPLAY_9(this);
 }
 
 //=============================================================================
@@ -1273,48 +1311,34 @@ void PlayerObject::handleUIEvent(uint32 action,int32 element,BString inputStr,UI
     {
         // gLogger->log(LogManager::DEBUG,"PlayerObject::handleUIEvent element = %d",element);
 
-        // Handle non-selected response as if closest cloning facility was selected,
-        // until we learn how to restart the dialog when nothing selected.
-        if (element < 0 || element > 1)
-        {
-            element = 0;
-            // No selection made, re-open the dialog.
-            // window->sendCreate();
-            // break;
-        }
-
         UICloneSelectListBox* lb = dynamic_cast<UICloneSelectListBox*>(window);
 
         if ((lb) && (lb->getBuildingList()->size() > 0))
         {
+            // No selection: the top of the list (the stored clone, or else
+            // the nearest facility).
+            if (element < 0 || element >= static_cast<int32>(lb->getBuildingList()->size()))
+            {
+                element = 0;
+            }
+
             if (BuildingObject* building = lb->getBuildingList()->at(element))
             {
                 if (SpawnPoint* sp = building->getRandomSpawnPoint())
                 {
-                    if (element == 1)
+                    if (building->getId() == getPreDesignatedCloningFacilityId())
                     {
-                        // Clone at the pre-designated facility...
+                        // Clone at the pre-designated facility (the stored clone)...
                         mObjectController.cloneAtPreDesignatedFacility(this, sp);
                     }
-                    else //  if (element == 0)  // Handle non-selected response as if closest cloning facility was selected,
-                        // until we learn how to restart the dialog when nothing selected.
+                    else
                     {
-                        // We selected the closest facility, but that CAN be the same as the pre-designated.
-                        if (lb->getBuildingList()->size() > 1)
-                        {
-                            // We do have more than one selection
-                            if (BuildingObject* preDesignatedBuilding = lb->getBuildingList()->at(1))
-                            {
-                                if (preDesignatedBuilding == building)
-                                {
-                                    // Clone at the pre-designated facility...
-                                    mObjectController.cloneAtPreDesignatedFacility(this, sp);
-                                    break;
-                                }
-                            }
-                        }
                         if (this->mNewPlayerExemptions == 0)
                         {
+                            // Fill the pools first: a wound can't exceed the
+                            // pool's current points, and death left health at 0.
+                            this->getHam()->restoreMainPools();
+
                             // Add wounds...
                             this->getHam()->updatePrimaryWounds(100);
 
@@ -1815,6 +1839,27 @@ void PlayerObject::clone(uint64 parentId, const glm::quat& dir, const glm::vec3&
     this->CleanUpBuffs();
     this->getHam()->resetModifiers();
     //TODO reset skillmodifiers
+
+    // Revive. The Dead posture refuses every transition out of it and locks
+    // the state layers, so the clone sets it here; warpPlanet's
+    // resetProperties then stands the player up and tells the client.
+    // Death's clearing of the action states (Combat...) was refused by the
+    // same lock, so clear them here too.
+    states.unblock();
+    states.clearAllStates();
+    // Berserk and Center of Being end with death too.
+    if (gCombatManager)
+    {
+        gCombatManager->clearSelfBuffs(this);
+    }
+    states.setPosture(CreaturePosture_Upright);
+    states.setLocomotion(CreatureLocomotion_Standing);
+    mHam.restoreMainPools();
+    // The civil war: a member clones on leave (docs/FACTIONS.md).
+    if (gFactionManager)
+    {
+        gFactionManager->cloned(this);
+    }
     gMessageLib->sendCurrentHitpointDeltasCreo6_Full(this);
 
     // Handle free deaths for newbies.
@@ -1998,7 +2043,7 @@ EMLocationType PlayerObject::getPlayerLocation()
     else
     {
         // we are not in a cell but maybe in a camp
-        if(!gStructureManager->checkinCamp(this))
+        if(gStructureManager->checkinCamp(this))
         {
             return EMLocation_Camp;
         }
@@ -2015,6 +2060,18 @@ Object* PlayerObject::getHealingTarget(PlayerObject* Player) const
         //check duel
         if (Player->checkDuelList(PlayerTarget))
             return Player;
+        // "Medics and Doctors of one faction cannot heal members of the
+        // opposing faction" (An Empire Divided, p. 380); one on leave is
+        // not known as a member (the 2004 guide, p. 167).
+        const std::string side = Player->getFaction().getAnsi();
+        const std::string targetSide = PlayerTarget->getFaction().getAnsi();
+        if (common::IsFactionMember(side) && common::IsFactionMember(targetSide) && side != targetSide
+                && Player->getFactionStatus() != common::kFactionOnLeave
+                && PlayerTarget->getFactionStatus() != common::kFactionOnLeave)
+        {
+            gMessageLib->SendSystemMessage(::common::OutOfBand("healing", "pvp_no_help"), Player);
+            return Player;
+        }
         //check pvp status
         if(Player->getPvPStatus() != PlayerTarget->getPvPStatus())
         {
@@ -2325,4 +2382,62 @@ bool PlayerObject::handleLocomotionUpdate(::common::IEventPtr triggered_event)
         return true;
     }
     return false;
+}
+
+//=============================================================================
+//
+// The player's combat level (pre-CU): each 100 points of the "private combat
+// difficulty" skill mod for the kind of weapon equipped (unarmed with none)
+// is a level, on top of the 500 every player starts with (level 5), at most
+// 25. The client rates a creature's or NPC's difficulty against it. Source:
+// the swganh wiki's "Combat Difficulty Rating" page (the live game's
+// mechanics); the mods per skill box are the client's skill data.
+//
+
+namespace {
+uint16 combatLevelFor(int32 difficulty)
+{
+    int32 level = (500 + std::max<int32>(difficulty, 0)) / 100;
+    return static_cast<uint16>(std::min<int32>(level, 25));
+}
+}
+
+void PlayerObject::updateCombatLevel(bool sendDelta)
+{
+    uint32 group = WeaponGroup_Unarmed;
+    if (Weapon* weapon = dynamic_cast<Weapon*>(getEquipManager()->getEquippedObject(CreatureEquipSlot_Hold_Left)))
+    {
+        group = weapon->getGroup();
+    }
+
+    // getSkillModValue gives -1000 for a mod the player hasn't got.
+    int32 difficulty = 0;
+    switch (group)
+    {
+    case WeaponGroup_1h:      difficulty = getSkillModValue(SMod_private_onehandmelee_combat_difficulty); break;
+    case WeaponGroup_2h:      difficulty = getSkillModValue(SMod_private_twohandmelee_combat_difficulty); break;
+    case WeaponGroup_Polearm: difficulty = getSkillModValue(SMod_private_polearm_combat_difficulty); break;
+    case WeaponGroup_Rifle:   difficulty = getSkillModValue(SMod_private_rifle_combat_difficulty); break;
+    case WeaponGroup_Pistol:  difficulty = getSkillModValue(SMod_private_pistol_combat_difficulty); break;
+    case WeaponGroup_Carbine: difficulty = getSkillModValue(SMod_private_carbine_combat_difficulty); break;
+    case WeaponGroup_Flamethrower:
+    case WeaponGroup_Launcher: difficulty = getSkillModValue(SMod_private_heavyweapon_combat_difficulty); break;
+    case WeaponGroup_Saber:
+        difficulty = std::max(getSkillModValue(SMod_private_onehandlightsaber_combat_difficulty),
+                     std::max(getSkillModValue(SMod_private_twohandlightsaber_combat_difficulty),
+                              getSkillModValue(SMod_private_polearmlightsaber_combat_difficulty)));
+        break;
+    default:                  difficulty = getSkillModValue(SMod_private_unarmed_combat_difficulty); break;
+    }
+
+    uint16 level = combatLevelFor(difficulty);
+    if (level == getCL())
+    {
+        return;
+    }
+    setCL(level);
+    if (sendDelta)
+    {
+        gMessageLib->sendCombatLevelUpdate(this);
+    }
 }

@@ -1,26 +1,21 @@
 include(MMOServerExecutable)
 
- AddMMOServerExecutable(ZoneServer
+AddMMOServerExecutable(ZoneServer
     MMOSERVER_DEPS
-    DatabaseManager
-NetworkManager
-MessageLib
-SwgProtocol
-ScriptEngine
-libanh
-Utils
-Common
-ADDITIONAL_INCLUDE_DIRS
-${LUA_INCLUDE_DIR}
-${NOISE_INCLUDE_DIR}
-${TOLUAPP_INCLUDE_DIR}
-DEBUG_LIBRARIES
-${LUA_LIBRARY_DEBUG}
-${NOISE_LIBRARY_DEBUG}
-${TOLUAPP_LIBRARY_DEBUG}
-OPTIMIZED_LIBRARIES
-${LUA_LIBRARY_RELEASE}
-${NOISE_LIBRARY_RELEASE}
-${TOLUAPP_LIBRARY_RELEASE}
-"-lrt"
+        libanh
+        Utils
+        Common
+        DatabaseManager
+        NetworkManager
+        MessageLib
+        SwgProtocol
+        ScriptEngine
+    LIBRARIES
+        mmo::lua
+        mmo::tolua
+        mmo::noise
 )
+
+# Visual Studio solutions: the zone F5 starts; change it in the project's
+# Debugging properties.
+set_target_properties(ZoneServer PROPERTIES VS_DEBUGGER_COMMAND_ARGUMENTS "--ZoneName tutorial")

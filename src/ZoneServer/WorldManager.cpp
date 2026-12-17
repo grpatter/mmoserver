@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "WorldManager.h"
+#include "WanderManager.h"
 
 #include <cassert>
 
@@ -89,6 +90,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "WorldConfig.h"
 #include "ZoneOpcodes.h"
 #include "ZoneServer.h"
+#include "FactionManager.h"
 
 using std::dynamic_pointer_cast;
 using std::shared_ptr;
@@ -148,8 +150,9 @@ WorldManager::WorldManager(uint32 zoneId,ZoneServer* zoneServer,Database* databa
     TreasuryManager::Init(database);
     ConversationManager::Init(database);
     CraftingSessionFactory::Init(database);
-    /*if(zoneId != 41)
-        MissionManager::Init(database,mZoneId);*/
+    // Missions: not in the tutorial (which has no mission terminals in use)
+    if(zoneId != 41)
+        MissionManager::Init(database,mZoneId);
 
     // register world script hooks
     _registerScriptHooks();
@@ -428,6 +431,19 @@ bool WorldManager::_handleDisconnectUpdate(uint64 callTime,void* ref)
 
 //======================================================================================================================
 
+//======================================================================================================================
+//
+// Replace expired resources and load the changes.
+//
+
+bool WorldManager::_handleResourceRotation(uint64 callTime,void* ref)
+{
+    gResourceManager->rotateResources();
+    return true;
+}
+
+//======================================================================================================================
+
 bool WorldManager::_handleShuttleUpdate(uint64 callTime,void* ref)
 {
     ShuttleList::iterator shuttleIt = mShuttleList.begin();
@@ -686,6 +702,11 @@ bool WorldManager::_handleVariousUpdates(uint64 callTime, void* ref)
 {
     gForageManager->forageUpdate();
     gFireworkManager->Process();
+    if (gFactionManager)
+    {
+        gFactionManager->process();
+    }
+    gWanderManager->process(GetCurrentGlobalTick());
     return true;
 }
 
@@ -849,6 +870,8 @@ void WorldManager::_handleLoadComplete()
 	mSubsystemScheduler->addTask(fastdelegate::MakeDelegate(this,&WorldManager::_handleGeneralObjectTimers),5,2000,NULL);
 	mSubsystemScheduler->addTask(fastdelegate::MakeDelegate(this,&WorldManager::_handleGroupObjectTimers),5,gWorldConfig->getGroupMissionUpdateTime(),NULL);
 	mSubsystemScheduler->addTask(fastdelegate::MakeDelegate(this,&WorldManager::_handleVariousUpdates),7,1000, NULL);
+	mSubsystemScheduler->addTask(fastdelegate::MakeDelegate(this,&WorldManager::_handleResourceRotation),9,
+		gWorldConfig->getConfiguration<uint32>("Zone_Resource_Rotation_Interval",600)*1000,NULL);
 
 	// Init NPC Manager, will load lairs from the DB.
 	(void)NpcManager::Instance();
@@ -1348,5 +1371,24 @@ void WorldManager::removePlayerfromAccountMap(uint64 playerID)
     else
     {
         LOG(ERR) << "Error removing player from account map [" << player->getAccountId() << "]";
+    }
+}
+
+//======================================================================================================================
+//
+// Every cloning facility on the planet. The clone window searched only 8 km
+// around the player, so a player killed further out (the Krayt Graveyard is
+// more than that from any town) got no window and could not clone.
+//
+
+void WorldManager::getCloningFacilities(ObjectSet* facilities)
+{
+    for (ObjectMap::iterator it = mObjectMap.begin(); it != mObjectMap.end(); ++it)
+    {
+        BuildingObject* building = dynamic_cast<BuildingObject*>(it->second);
+        if (building && building->getBuildingFamily() == BuildingFamily_Cloning_Facility)
+        {
+            facilities->insert(building);
+        }
     }
 }

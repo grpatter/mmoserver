@@ -40,6 +40,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "ManufacturingSchematic.h"
 #include "MissionObject.h"
 #include "NPCObject.h"
+#include "CombatManager.h"
 #include "ObjectController.h"
 #include "ObjectControllerCommandMap.h"
 #include "ObjectControllerOpcodes.h"
@@ -76,6 +77,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "SwgProtocol/ObjectControllerEvents.h"
 
 #include <cassert>
+#include <cerrno>
+#include <cstdlib>
+#include "ScriptEngine/ScriptEngine.h"
 
 using ::common::IEventPtr;
 using ::common::OutOfBand;
@@ -162,6 +166,8 @@ void ObjectController::_handleOpenContainer(uint64 targetId,Message* message,Obj
 
 		bool aContainer = false;
 
+		gScriptEngine->raiseEvent(ScriptEvent("container_opened", targetId, playerObject->getId()));
+
 		if (gWorldConfig->isTutorial())
 		{
 			playerObject->getTutorial()->containerOpen(targetId);
@@ -212,6 +218,8 @@ void ObjectController::_handleCloseContainer(uint64 targetId,Message* message,Ob
 {
     PlayerObject*	playerObject	= dynamic_cast<PlayerObject*>(mObject);
 
+    gScriptEngine->raiseEvent(ScriptEvent("container_closed", targetId, playerObject->getId()));
+
     if (gWorldConfig->isTutorial())
     {
         playerObject->getTutorial()->containerClose(targetId);
@@ -227,6 +235,35 @@ void ObjectController::_handleCloseContainer(uint64 targetId,Message* message,Ob
 void ObjectController::_handleTransferItem(uint64 targetId,Message* message,ObjectControllerCmdProperties* cmdProperties)
 {
 	_handleTransferItemMisc(targetId, message, cmdProperties);
+}
+
+//=============================================================================
+//
+// The bank's safe deposit box (KNOWN_ISSUES #27): only its owner, at a bank
+// terminal on the bank's planet, once the box has been opened (loaded).
+//
+static bool safetyDepositReachable(Bank* bank, PlayerObject* player)
+{
+	if(!player || bank->getParentId() != player->getId())
+	{
+		return false;
+	}
+	if(static_cast<uint32>(bank->planet()) != gWorldManager->getZoneId())
+	{
+		gMessageLib->SendSystemMessage(L"You are not a member of this bank.", player);
+		return false;
+	}
+	if(bank->getLoadState() != LoadState_Loaded)
+	{
+		return false;
+	}
+	Object* terminal = gWorldManager->getNearestTerminal(player, TanType_BankTerminal, 16);
+	if(!terminal || glm::distance(terminal->getWorldPosition(), player->getWorldPosition()) > 16.0f)
+	{
+		gMessageLib->SendSystemMessage(L"You must be at a bank terminal to use your safe deposit box.", player);
+		return false;
+	}
+	return true;
 }
 
 //=============================================================================
@@ -248,6 +285,20 @@ bool ObjectController::checkContainingContainer(uint64 containingContainer, uint
 			return true;
 		}
 
+		// A corpse we may loot: a dead creature's inventory, with loot
+		// rights (the same check as the corpse's loot radial).
+		NPCObject* corpse = dynamic_cast<NPCObject*>(gWorldManager->getObjectById(containingContainer - INVENTORY_OFFSET));
+		PlayerObject* looter = dynamic_cast<PlayerObject*>(gWorldManager->getObjectById(playerId));
+		if (corpse && looter && corpse->isDead()
+			&& corpse->allowedToLoot(playerId, looter->getGroupId()))
+		{
+			Inventory* corpseInventory = dynamic_cast<Inventory*>(corpse->getEquipManager()->getEquippedObject(CreatureEquipSlot_Inventory));
+			if (corpseInventory && corpseInventory->getId() == containingContainer)
+			{
+				return true;
+			}
+		}
+
 		return false;
 
 	}
@@ -256,6 +307,11 @@ bool ObjectController::checkContainingContainer(uint64 containingContainer, uint
 	{
 		//its us
 		return true;
+	}
+
+	if(Bank* bank = dynamic_cast<Bank*>(container))
+	{
+		return safetyDepositReachable(bank, dynamic_cast<PlayerObject*>(gWorldManager->getObjectById(playerId)));
 	}
 
 	uint64 ownerId = gSpatialIndexManager->getObjectMainParent(container);
@@ -372,6 +428,14 @@ bool ObjectController::checkTargetContainer(uint64 targetContainerId, Object* ob
 		
 	}
 
+	if(Bank* bank = dynamic_cast<Bank*>(targetContainer))
+	{
+		if(!safetyDepositReachable(bank, playerObject))
+		{
+			return false;
+		}
+	}
+
 	//====================================================================00
 	//check access permissions first
 
@@ -423,7 +487,7 @@ bool ObjectController::checkTargetContainer(uint64 targetContainerId, Object* ob
 			if(building->checkCapacity(objectSize))
 			{
 				//*****************************
-				//if it is the House wé dont need to check a containers capacity further down
+				//if it is the House wÃ© dont need to check a containers capacity further down
 				if(!tangibleContainer)   //mainly as the container might not exist if its placed in the house directly
 					return true;
 
@@ -521,7 +585,10 @@ bool ObjectController::removeFromContainer(uint64 targetContainerId, uint64 targ
 	if (tangible->getParentId() == playerObject->getId())
 	{
 		// unequip it
-		return playerObject->getEquipManager()->unEquipItem(itemObject);
+		bool unequipped = playerObject->getEquipManager()->unEquipItem(itemObject);
+		// The weapon in hand may have changed: the target window's accuracy.
+		gCombatManager->sendWeaponRanges(playerObject);
+		return unequipped;
 		
 	}
 	
@@ -529,6 +596,8 @@ bool ObjectController::removeFromContainer(uint64 targetContainerId, uint64 targ
 	Container* container = dynamic_cast<Container*>(gWorldManager->getObjectById(tangible->getParentId()));
 	if (container)
 	{
+		gScriptEngine->raiseEvent(ScriptEvent("item_transferred", targetId, playerObject->getId())
+			.set("from_container", static_cast<double>(container->getId())));
 		container->removeObject(itemObject);
 		//gContainerManager->destroyObjectToRegisteredPlayers(container, tangible->getId());
 		if (gWorldConfig->isTutorial())
@@ -566,6 +635,12 @@ bool ObjectController::removeFromContainer(uint64 targetContainerId, uint64 targ
 		// we destroy the item in this case as its a temporary!! 
 		// we do not want to clog the db with unlooted items
 		gContainerManager->destroyObjectToRegisteredPlayers(creatureInventory, tangible->getId());
+		// The corpse's loot window sends its items without registering the
+		// player to the corpse, so the looter is told separately.
+		if (!creatureInventory->checkRegisteredWatchers(playerObject))
+		{
+			gMessageLib->sendDestroyObject(tangible->getId(), playerObject);
+		}
 
 		ObjectIDList* invObjList = creatureInventory->getObjects();
 		if (invObjList->size() == 0)
@@ -574,6 +649,10 @@ bool ObjectController::removeFromContainer(uint64 targetContainerId, uint64 targ
 			gWorldManager->addCreatureObjectForTimedDeletion(creatureInventory->getParentId(), LootedCorpseTimeout);
 		}
 		
+		gScriptEngine->raiseEvent(ScriptEvent("item_transferred", targetId, playerObject->getId())
+			.set("from_container", static_cast<double>(creatureInventory->getId()))
+			.set("corpse", static_cast<double>(creatureInventory->getParentId())));
+
 		if (gWorldConfig->isTutorial())
 		{
 			// TODO: Update tutorial about the loot.
@@ -583,6 +662,9 @@ bool ObjectController::removeFromContainer(uint64 targetContainerId, uint64 targ
 		//bail out here and request the item over the db - as the item in the NPC has a temporary id and we dont want that in the db
 		// This ensure that we do not use/store any of the temp id's in the database.
         gObjectFactory->requestNewDefaultItem(inventory, item->getItemFamily(), item->getItemType(), inventory->getId(), 99, glm::vec3(), "");
+
+		// The temporary item is out of the corpse's inventory; free it.
+		gWorldManager->destroyObject(itemObject);
 		return false;
 
 	}		   
@@ -651,15 +733,15 @@ void ObjectController::_handleTransferItemMisc(uint64 targetId,Message* message,
 
 
 
-	if(swscanf(dataStr.getUnicode16(),L"%"WidePRIu64 L" %u %f %f %f",&targetContainerId,&linkType,&x,&y,&z) != 5)
+	if(swscanf(dataStr.getUnicode16().c_str(),L"%" WidePRIu64 L" %u %f %f %f",&targetContainerId,&linkType,&x,&y,&z) != 5)
 	{
-		DLOG(INFO) << "ObjController::_handleTransferItemMisc: Error in parameters";
+		LOG(INFO) << "Transfer of " << targetId << " refused: bad parameters";
 		return;
 	}
 
 	if (!itemObject)
 	{
-		DLOG(WARNING) << "ObjController::_handleTransferItemMisc: No Object to transfer :(";
+		LOG(INFO) << "Transfer of " << targetId << " refused: no such object";
 		return;
 	}
 
@@ -667,7 +749,7 @@ void ObjectController::_handleTransferItemMisc(uint64 targetId,Message* message,
 	if(!tangible)
 	{
 		//no tagible - get out of here
-		DLOG(WARNING) << "ObjController::_handleTransferItemMisc: No tangible to transfer :(";
+		LOG(INFO) << "Transfer of " << targetId << " refused: not a tangible";
 		return;
 	}
 
@@ -675,10 +757,10 @@ void ObjectController::_handleTransferItemMisc(uint64 targetId,Message* message,
 	Object* newContainer = gWorldManager->getObjectById(targetContainerId);
 	Object* oldContainer = gWorldManager->getObjectById(tangible->getParentId());
 	
-	DLOG(INFO) << "ObjController::_handleTransferItemMisc: parameters";
-	DLOG(INFO) << "ObjController::_handleTransferItemMisc: newcontainer : " << targetContainerId;
-	DLOG(INFO) << "ObjController::_handleTransferItemMisc: oldcontainer : " << tangible->getParentId();
-	DLOG(INFO) << "ObjController::_handleTransferItemMisc: linktype : " << linkType;
+		// Linux builds do not define _DEBUG, so DLOG says nothing there: these
+	// lines use LOG, one per transfer (KNOWN_ISSUES #17).
+	LOG(INFO) << "Transfer of " << targetId << " by " << playerObject->getId() << " from " << tangible->getParentId()
+	          << " to " << targetContainerId << " (link " << linkType << ")";
 
 	// We may want to transfer other things than items...basically tangibleObjects!
 	// resourcecontainers / factory crates
@@ -725,13 +807,13 @@ void ObjectController::_handleTransferItemMisc(uint64 targetId,Message* message,
 
 	if(!checkTargetContainer(targetContainerId,itemObject))
 	{
-		DLOG(INFO) << "ObjController::_handleTransferItemMisc:TargetContainer is not valid :(";
+		LOG(INFO) << "Transfer of " << targetId << " refused: the target container " << targetContainerId << " does not take it";
 		return;
 	}
 
 	if(!checkContainingContainer(tangible->getParentId(), playerObject->getId()))
 	{
-		DLOG(INFO) << "ObjController::_handleTransferItemMisc:ContainingContainer is not allowing the transfer :(";
+		LOG(INFO) << "Transfer of " << targetId << " refused: no access to its container " << tangible->getParentId();
 		return;
 
 	}
@@ -739,7 +821,7 @@ void ObjectController::_handleTransferItemMisc(uint64 targetId,Message* message,
 	// Remove the object from whatever contains it.
 	if(!removeFromContainer(targetContainerId, targetId))
 	{
-		DLOG(INFO) << "ObjectController::_handleTransferItemMisc: removeFromContainer failed :( this might be caused by looting a corpse though";
+		LOG(INFO) << "Transfer of " << targetId << " handled by its container (corpse loot) or refused by it";
 		return;
 	}
 
@@ -782,9 +864,9 @@ void ObjectController::_handleTransferItemMisc(uint64 targetId,Message* message,
 		
 		ResourceContainer* rc = dynamic_cast<ResourceContainer*>(itemObject);
 		if(rc)
-			mDatabase->executeSqlAsync(0,0,"UPDATE %s.resource_containers SET parent_id ='%I64u', oX='%f', oY='%f', oZ='%f', oW='%f', x='%f', y='%f', z='%f' WHERE id='%I64u'",mDatabase->galaxy(),itemObject->getParentId(), itemObject->mDirection.x, itemObject->mDirection.y, itemObject->mDirection.z, itemObject->mDirection.w, itemObject->mPosition.x, itemObject->mPosition.y, itemObject->mPosition.z, itemObject->getId());
+			mDatabase->executeSqlAsync(0,0,"UPDATE %s.resource_containers SET parent_id ='%" PRIu64 "', oX='%f', oY='%f', oZ='%f', oW='%f', x='%f', y='%f', z='%f' WHERE id='%" PRIu64 "'",mDatabase->galaxy(),itemObject->getParentId(), itemObject->mDirection.x, itemObject->mDirection.y, itemObject->mDirection.z, itemObject->mDirection.w, itemObject->mPosition.x, itemObject->mPosition.y, itemObject->mPosition.z, itemObject->getId());
 		else
-			mDatabase->executeSqlAsync(0,0,"UPDATE %s.items SET parent_id ='%I64u', oX='%f', oY='%f', oZ='%f', oW='%f', x='%f', y='%f', z='%f' WHERE id='%I64u'",mDatabase->galaxy(),itemObject->getParentId(), itemObject->mDirection.x, itemObject->mDirection.y, itemObject->mDirection.z, itemObject->mDirection.w, itemObject->mPosition.x, itemObject->mPosition.y, itemObject->mPosition.z, itemObject->getId());
+			mDatabase->executeSqlAsync(0,0,"UPDATE %s.items SET parent_id ='%" PRIu64 "', oX='%f', oY='%f', oZ='%f', oW='%f', x='%f', y='%f', z='%f' WHERE id='%" PRIu64 "'",mDatabase->galaxy(),itemObject->getParentId(), itemObject->mDirection.x, itemObject->mDirection.y, itemObject->mDirection.z, itemObject->mDirection.w, itemObject->mPosition.x, itemObject->mPosition.y, itemObject->mPosition.z, itemObject->getId());
 
 
 		cell->addObjectSecure(itemObject);
@@ -805,6 +887,8 @@ void ObjectController::_handleTransferItemMisc(uint64 targetId,Message* message,
 			LOG(WARNING) << "ObjectController::_handleTransferItemMisc: Error equipping  " << item->getId();
 			//panik!!!!!!
 		}
+		// The weapon in hand may have changed: the target window's accuracy.
+		gCombatManager->sendWeaponRanges(player);
 		
 		itemObject->setParentIdIncDB(newContainer->getId());
 		return;
@@ -976,8 +1060,16 @@ void ObjectController::_handleGetAttributesBatch(uint64 targetId,Message* messag
 
     for(uint16 i = 0; i < elementCount; i++)
     {
+        // Skip tokens that aren't object ids instead of failing the batch.
+        const char* token = dataElements[i].getAnsi();
+        char* end = nullptr;
+        errno = 0;
+        uint64 itemId = strtoull(token, &end, 10);
+        if (end == token || *end != '\0' || errno == ERANGE || itemId == 0)
+        {
+            continue;
+        }
 
-        uint64 itemId	= boost::lexical_cast<uint64>(dataElements[i].getAnsi());
         Object* object	= gWorldManager->getObjectById(itemId);
 
         if(object == NULL)
@@ -1058,6 +1150,8 @@ void ObjectController::_handleGetAttributesBatch(uint64 targetId,Message* messag
                     {
                         if (item->getItemFamily() == ItemFamily_Foods)
                         {
+                            gScriptEngine->raiseEvent(ScriptEvent("inventory_item_examined", item->getId(), playerObject->getId())
+                                .set("food", 1.0));
                             playerObject->getTutorial()->tutorialResponse("foodSelected");
                         }
                     }
@@ -1395,8 +1489,10 @@ bool HandleBurstRun(Object* object, Object* target, Message* message, ObjectCont
     //Send the burst run system message to the player
     gMessageLib->SendSystemMessage(L"You run as hard as you can!", player);
 
-    //Now send the burst run combat spam message to InRange
-    gMessageLib->sendCombatSpam(player, player, 0, "cbt_spam", "burstrun_start");
+    // The players around see it in their combat log ("%TU puts on a sudden
+    // burst of speed!"); the runner has had its own line above, and the
+    // third-person one gave its client "NO GRAMMAR DATA".
+    gMessageLib->sendCombatSpam(player, player, 0, "cbt_spam", "burstrun_start", NULL, 0, L"", false);
 
     // Duration of the burst run effect in seconds.
     uint32_t effect_duration_sec = gWorldConfig->getConfiguration<uint32_t>("Player_BurstRun_Time", 60);
@@ -1418,7 +1514,7 @@ bool HandleBurstRun(Object* object, Object* target, Message* message, ObjectCont
 
             // Alert the player the burst run has ended and that they are now tired.
             gMessageLib->SendSystemMessage(OutOfBand("cbt_spam", "burstrun_stop_single"), player);
-            gMessageLib->sendCombatSpam(player, player, 0, "cbt_spam", "burstrun_stop");
+            gMessageLib->sendCombatSpam(player, player, 0, "cbt_spam", "burstrun_stop", NULL, 0, L"", false);
             gMessageLib->SendSystemMessage(OutOfBand("combat_effects", "burst_run_tired"), player);
         }
     });

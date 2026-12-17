@@ -48,6 +48,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 HouseObject::HouseObject() : BuildingObject()
 {
     mType = ObjType_Building;
+    mSign = NULL;
 
     setWidth(64);
     setHeight(64);
@@ -121,7 +122,7 @@ void HouseObject::handleObjectMenuSelect(uint8 messageType,Object* srcObject)
 }
 
 //=============================================================================
-// ´not needed - this is handled over the structures terminal
+// Â´not needed - this is handled over the structures terminal
 void HouseObject::prepareCustomRadialMenu(CreatureObject* creatureObject, uint8 itemCount)
 {
 

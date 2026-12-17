@@ -45,7 +45,7 @@ CREATE TABLE `namegen_lastname` (
   PRIMARY KEY  (`lastname`),
   KEY `fk_namegen_last_species` (`species`),
   CONSTRAINT `fk_namegen_last_species` FOREIGN KEY (`species`) REFERENCES `race` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8 ROW_FORMAT=COMPRESSED;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
 --
 -- Dumping data for table `namegen_lastname`

@@ -28,9 +28,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #ifndef ANH_DATABASEMANAGER_DATABASEIMPLEMENTATIONMYSQL_H
 #define ANH_DATABASEMANAGER_DATABASEIMPLEMENTATIONMYSQL_H
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <boost/noncopyable.hpp>
 
@@ -51,6 +53,7 @@ public:
     ~DatabaseImplementationMySql();
 
     DatabaseResult* executeSql(const std::string& sql, bool procedure = false);
+    DatabaseResult* executePrepared(const std::string& sql, const std::vector<std::string>& params, bool procedure = false);
     void destroyResult(DatabaseResult* result);
 
     void getNextRow(DatabaseResult* result, DataBinding* binding, void* object) const;
@@ -62,6 +65,16 @@ public:
 
 private:
     void processFieldBinding_(std::unique_ptr<sql::ResultSet>& result, DataBinding* binding, uint32_t field_id, void* object) const;
+
+    void connect_();
+    void reconnectIfIdleTooLong_();
+
+    std::string host_;
+    uint16_t port_;
+    std::string user_;
+    std::string pass_;
+    std::string schema_;
+    std::chrono::steady_clock::time_point last_used_;
 
     std::unique_ptr<sql::Connection> connection_;
     std::unique_ptr<sql::Statement> statement_;

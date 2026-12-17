@@ -114,7 +114,6 @@ TradeManagerChatHandler::TradeManagerChatHandler(Database* database, MessageDisp
     mDatabase = database;
     mChatManager = chatManager;
     mMessageDispatch = dispatch;
-    mPlayerAccountMap = mChatManager->getPlayerAccountMap();
     TradeManagerAsyncContainer* asyncContainer;
 
     mMessageDispatch->RegisterMessageCallback(opIsVendorMessage,std::bind(&TradeManagerChatHandler::processHandleIsVendorMessage, this, std::placeholders::_1, std::placeholders::_2));
@@ -149,9 +148,9 @@ TradeManagerChatHandler::TradeManagerChatHandler(Database* database, MessageDisp
     //move to Handle dispatch message at some time
     uint32 ServerTimeInterval = 1;
 
-    std::tr1::shared_ptr<Timer> global_tick_timer(new Timer(CMTimer_GlobalTick,this,ServerTimeInterval*1000,NULL));
-    std::tr1::shared_ptr<Timer> tick_preserve_timer(new Timer(CMTimer_TickPreserve,this,ServerTimeInterval*10000,NULL));
-    std::tr1::shared_ptr<Timer> check_auctions_timer(new Timer(CMTimer_CheckAuctions,this,ServerTimeInterval*10000,NULL));
+    std::shared_ptr<Timer> global_tick_timer(new Timer(CMTimer_GlobalTick,this,ServerTimeInterval*1000,NULL));
+    std::shared_ptr<Timer> tick_preserve_timer(new Timer(CMTimer_TickPreserve,this,ServerTimeInterval*10000,NULL));
+    std::shared_ptr<Timer> check_auctions_timer(new Timer(CMTimer_CheckAuctions,this,ServerTimeInterval*10000,NULL));
 
     mTimers.push_back(global_tick_timer);
     mTimers.push_back(tick_preserve_timer);
@@ -238,15 +237,22 @@ void TradeManagerChatHandler::handleDatabaseJobComplete(void* ref,DatabaseResult
     Player* player(0);
     if (asynContainer->mClient) {
 
-        PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(asynContainer->mClient->getAccountId());
+        PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(asynContainer->mClient->getAccountId());
 
-        if(accIt != mPlayerAccountMap.end())
+        if(accIt != mChatManager->getPlayerAccountMap().end())
             player = (*accIt).second;
         else
         {
             LOG(WARNING) << "Error getting player from account map " << asynContainer->mClient->getAccountId();
             return;
         }
+    }
+
+    // A prepared statement that failed (logged) has no result.
+    if (!result)
+    {
+        SAFE_DELETE(asynContainer);
+        return;
     }
 
     switch(asynContainer->mQueryType)
@@ -258,6 +264,13 @@ void TradeManagerChatHandler::handleDatabaseJobComplete(void* ref,DatabaseResult
         binding->addField(DFT_uint64,offsetof(AuctionItem,ItemID),8,0);
         binding->addField(DFT_uint64,offsetof(AuctionItem,BazaarID),8,1);
         binding->addField(DFT_uint32,offsetof(AuctionItem,ItemTyp),4,2);
+        if (result->getRowCount() == 0) {
+            // Not this player's listing, or gone already.
+            LOG(WARNING) << "Retrieve refused: auction " << asynContainer->AuctionID << " is not owned by " << player->getCharId();
+            gChatMessageLib->SendRetrieveAuctionItemResponseMessage(asynContainer->mClient, asynContainer->AuctionID, 1);
+            mDatabase->destroyDataBinding(binding);
+            break;
+        }
         AuctionItem AuctionTemp;
         result->getNextRow(binding,&AuctionTemp);
         //can we retrieve the item from our terminal???
@@ -376,7 +389,7 @@ void TradeManagerChatHandler::handleDatabaseJobComplete(void* ref,DatabaseResult
 
             resItemDescription = new ItemDescriptionAttributes;
             strcpy(resItemDescription->name,"amount");
-            sprintf(resItemDescription->value,"%"PRIu32"/100000",mItemDescription->amount);
+            sprintf(resItemDescription->value,"%" PRIu32"/100000",mItemDescription->amount);
             mAtrributesList.push_back(resItemDescription);
 
             resItemDescription = new ItemDescriptionAttributes;
@@ -529,15 +542,22 @@ void TradeManagerChatHandler::handleDatabaseJobComplete(void* ref,DatabaseResult
         binding->addField(DFT_uint32,offsetof(AuctionItem, HighProxy), 4, 2);
 
         uint64 count = result->getRowCount();
-        if (count >= 1)	{
-            //the Query actually only yields a result when we are dealing with an auction
-            for(uint16 i=0; i <count; i++) {
-                result->getNextRow(binding,&Item);
-                gChatMessageLib->sendBidderCancelAuctionMail(asynContainer->mClient, player->getCharId(), Item.BidderID, Item.Name);
-
-                //TODO
-                //refund the bidders
+        if (count == 0) {
+            // Not this player's listing, or gone already.
+            LOG(WARNING) << "Cancel refused: auction " << asynContainer->AuctionID << " is not owned by " << player->getCharId();
+            gChatMessageLib->sendCanceLiveAuctionResponseMessage(asynContainer->mClient, 1, asynContainer->AuctionID);
+            mDatabase->destroyDataBinding(binding);
+            break;
+        }
+        for(uint64 i = 0; i < count; i++) {
+            result->getNextRow(binding,&Item);
+            if (Item.BidderID == 0) {
+                continue;  // the row of a listing without bids
             }
+            gChatMessageLib->sendBidderCancelAuctionMail(asynContainer->mClient, player->getCharId(), Item.BidderID, Item.Name);
+
+            //TODO
+            //refund the bidders
         }
         int8 sql[100];
         sprintf(sql, "SELECT %s.sf_CancelLiveAuction ('%" PRIu64 "')", mDatabase->galaxy(),  asynContainer->AuctionID);
@@ -930,7 +950,7 @@ void TradeManagerChatHandler::handleDatabaseJobComplete(void* ref,DatabaseResult
             if(AuctionTemp->BidderID != asynContainer->AuctionTemp->OwnerID) {
                 TradeManagerAsyncContainer* asyncContainer;
 
-                sprintf(sql,"UPDATE %s.banks SET credits=credits+%"PRId32" WHERE id=%" PRIu64 "",mDatabase->galaxy(),asynContainer->MyProxy, AuctionTemp->BidderID+4);
+                sprintf(sql,"UPDATE %s.banks SET credits=credits+%" PRId32" WHERE id=%" PRIu64 "",mDatabase->galaxy(),asynContainer->MyProxy, AuctionTemp->BidderID+4);
                 asyncContainer = new TradeManagerAsyncContainer(TRMQuery_NULL,NULL);
                 mDatabase->executeSqlAsync(this,asyncContainer,sql);
                 
@@ -983,18 +1003,12 @@ void TradeManagerChatHandler::handleDatabaseJobComplete(void* ref,DatabaseResult
             //_processAuctionBid(AuctionTemp,asynContainer,player);
             TradeManagerAsyncContainer* asyncContainer;
 
-            int8 name[40],*sqlPointer;
-            sqlPointer = name;
-            sqlPointer += mDatabase->escapeString(name,AuctionTemp->bidder_name,strlen(AuctionTemp->bidder_name));
-            *sqlPointer++ = '\0';
-
-            int8 sql[390];
-            sprintf(sql,"SELECT cbh.proxy_bid, cbh.max_bid, c.id FROM %s.characters AS c INNER JOIN %s.commerce_bidhistory AS cbh ON c.firstname = '%s' WHERE cbh.auction_id = %" PRIu64 " AND cbh.bidder_name = '",mDatabase->galaxy(),mDatabase->galaxy(),name,AuctionTemp->ItemID);
-
-            sqlPointer = sql + strlen(sql);
-            sqlPointer += mDatabase->escapeString(sqlPointer,AuctionTemp->bidder_name, strlen(AuctionTemp->bidder_name));
-            *sqlPointer++ = '\'';
-            *sqlPointer++ = '\0';
+            // The bidder's name is a bound value (names are not limited to
+            // letters, and escaped into a 40-byte buffer they overflowed it).
+            std::string galaxy = mDatabase->galaxy();
+            std::string sql = "SELECT cbh.proxy_bid, cbh.max_bid, c.id FROM " + galaxy + ".characters AS c INNER JOIN " + galaxy
+                + ".commerce_bidhistory AS cbh ON c.firstname = ? WHERE cbh.auction_id = " + std::to_string(AuctionTemp->ItemID)
+                + " AND cbh.bidder_name = ?";
 
             asyncContainer = new TradeManagerAsyncContainer(TRMQuery_ProcessBidAuction,asynContainer->mClient);
             asyncContainer->MyBid = asynContainer->MyBid;
@@ -1004,7 +1018,7 @@ void TradeManagerChatHandler::handleDatabaseJobComplete(void* ref,DatabaseResult
             asyncContainer->BuyerID = player->getCharId();
             asyncContainer->BazaarID = 0;//
             asyncContainer->AuctionTemp = AuctionTemp;
-            mDatabase->executeSqlAsync(this,asyncContainer,sql);
+            mDatabase->executePreparedAsync(this, asyncContainer, sql, {AuctionTemp->bidder_name, AuctionTemp->bidder_name});
             
             break;
         }
@@ -1209,11 +1223,9 @@ void TradeManagerChatHandler::processAuctionEMails(AuctionItem* auctionTemp)
 void TradeManagerChatHandler::processAuctionBid(TradeManagerAsyncContainer* asynContainer, Player* player)
 {
 //auction ...
-    int8 sql[250], PlayerName[40],*sqlPointer;
-
-    sqlPointer = PlayerName;
-    sqlPointer += mDatabase->escapeString(sqlPointer,player->getName().getAnsi(),player->getName().getLength());
-    *sqlPointer++ = '\0';
+    // The bidder's name is a bound value in each statement below.
+    std::string sql;
+    const std::string PlayerName = DatabaseParam(player->getName().getAnsi()).value;
 
     //Check the current add depending on the price
 
@@ -1243,13 +1255,14 @@ void TradeManagerChatHandler::processAuctionBid(TradeManagerAsyncContainer* asyn
         {
 
             //just update the high proxy
-            sprintf(sql,"UPDATE %s.commerce_bidhistory SET proxy_bid = '%"PRIu32"'WHERE auction_id = '%" PRIu64 "' AND bidder_name = '%s'",mDatabase->galaxy(), asynContainer->MyProxy, asynContainer->AuctionTemp->ItemID, PlayerName);
+            sql = std::string("UPDATE ") + mDatabase->galaxy() + ".commerce_bidhistory SET proxy_bid = " + std::to_string(asynContainer->MyProxy)
+                + " WHERE auction_id = " + std::to_string(asynContainer->AuctionTemp->ItemID) + " AND bidder_name = ?";
 
             TradeManagerAsyncContainer* asyncContainer;
             asyncContainer = new TradeManagerAsyncContainer(TRMQuery_ACKRetrieval,asynContainer->mClient);
 
             asyncContainer->AuctionID = asynContainer->AuctionTemp->ItemID;
-            mDatabase->executeSqlAsync(this,asyncContainer,sql);
+            mDatabase->executePreparedAsync(this, asyncContainer, sql, {PlayerName});
             
 
             return;
@@ -1305,20 +1318,22 @@ void TradeManagerChatHandler::processAuctionBid(TradeManagerAsyncContainer* asyn
         // what do we do if this is our first bid and we are NOT the high bidder?
         // sf_BidAuction only updates the bid of the high bidder
 
-        sprintf(sql, "SELECT %s.sf_BidUpdate ('%" PRIu64 "','%"PRIu32"','%"PRIu32"','%s')", mDatabase->galaxy(),  asynContainer->AuctionTemp->ItemID, asynContainer->MyBid, asynContainer->MyProxy, PlayerName);
+        sql = std::string("SELECT ") + mDatabase->galaxy() + ".sf_BidUpdate(" + std::to_string(asynContainer->AuctionTemp->ItemID) + ", "
+            + std::to_string(asynContainer->MyBid) + ", " + std::to_string(asynContainer->MyProxy) + ", ?)";
         TradeManagerAsyncContainer* asyncContainer;
         asyncContainer = new TradeManagerAsyncContainer(TRMQuery_ACKRetrieval, asynContainer->mClient);
-        mDatabase->executeSqlAsync(this, asyncContainer, sql);
+        mDatabase->executePreparedAsync(this, asyncContainer, sql, {PlayerName});
         
 
     }
 
-    sprintf(sql, "SELECT %s.sf_BidAuction ('%" PRIu64 "','%"PRIu32"','%"PRIu32"','%s')", mDatabase->galaxy(),  asynContainer->AuctionTemp->ItemID, TheBid, TheProxy, PlayerName);
+    sql = std::string("SELECT ") + mDatabase->galaxy() + ".sf_BidAuction(" + std::to_string(asynContainer->AuctionTemp->ItemID) + ", "
+        + std::to_string(TheBid) + ", " + std::to_string(TheProxy) + ", ?)";
     TradeManagerAsyncContainer* asyncContainer;
     asyncContainer = new TradeManagerAsyncContainer(TRMQuery_ACKRetrieval,asynContainer->mClient);
 
     asyncContainer->AuctionID = asynContainer->AuctionTemp->ItemID;
-    mDatabase->executeSqlAsync(this,asyncContainer,sql);
+    mDatabase->executePreparedAsync(this, asyncContainer, sql, {PlayerName});
     
 }
 
@@ -1327,9 +1342,9 @@ void TradeManagerChatHandler::ProcessCreateAuction(Message* message,DispatchClie
 {
     //we got a packet from zone concerning a started auction...
     Player* player;
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end())
+    if(accIt != mChatManager->getPlayerAccountMap().end())
         player = (*accIt).second;
     else
     {
@@ -1349,11 +1364,11 @@ void TradeManagerChatHandler::ProcessCreateAuction(Message* message,DispatchClie
     int8 Query[4096];		//depending on our Auction comments this can become long
     if (category != 0)
     {
-        sprintf(Query," UPDATE %s.commerce_auction SET start = '%" PRIu64 "', region_id = '%"PRIu32"', planet_id = '%"PRIu32"',category = '%"PRIu32"' WHERE auction_id = '%" PRIu64 "'",mDatabase->galaxy(), time, RegionID, player->getPlanetId(),category,ItemID);
+        sprintf(Query," UPDATE %s.commerce_auction SET start = '%" PRIu64 "', region_id = '%" PRIu32"', planet_id = '%" PRIu32"',category = '%" PRIu32"' WHERE auction_id = '%" PRIu64 "'",mDatabase->galaxy(), time, RegionID, player->getPlanetId(),category,ItemID);
     }
     else
     {
-        sprintf(Query," UPDATE %s.commerce_auction ca inner join %s.items i ON (i.id = ca.auction_id) inner join %s.item_types it ON (it.id = i.item_type) SET ca.start = '%" PRIu64 "' , ca.region_id = '%"PRIu32"', ca.planet_id = '%"PRIu32"', ca.category = it.bazaar_category  WHERE ca.auction_id = '%" PRIu64 "'", mDatabase->galaxy(),mDatabase->galaxy(),mDatabase->galaxy(),time, RegionID, player->getPlanetId(),ItemID);
+        sprintf(Query," UPDATE %s.commerce_auction ca inner join %s.items i ON (i.id = ca.auction_id) inner join %s.item_types it ON (it.id = i.item_type) SET ca.start = '%" PRIu64 "' , ca.region_id = '%" PRIu32"', ca.planet_id = '%" PRIu32"', ca.category = it.bazaar_category  WHERE ca.auction_id = '%" PRIu64 "'", mDatabase->galaxy(),mDatabase->galaxy(),mDatabase->galaxy(),time, RegionID, player->getPlanetId(),ItemID);
     }
 
 
@@ -1367,9 +1382,10 @@ void TradeManagerChatHandler::ProcessCreateAuction(Message* message,DispatchClie
 void TradeManagerChatHandler::processRetrieveAuctionItemMessage(Message* message,DispatchClient* client)
 {
     TradeManagerAsyncContainer* asyncContainer;
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end()) {
+    // Only for a player logged in (this returned for every one of them).
+    if(accIt == mChatManager->getPlayerAccountMap().end()) {
 		return;
     }
 
@@ -1379,9 +1395,12 @@ void TradeManagerChatHandler::processRetrieveAuctionItemMessage(Message* message
     uint64	ItemID		= message->getUint64();
     uint64	TerminalID	= message->getUint64();
 
-    int8 sql[200];
-    sprintf(sql,"SELECT auction_id, bazaar_id, itemtype FROM %s.commerce_auction c  WHERE c.auction_id = %" PRIu64 "",mDatabase->galaxy(),mDatabase->galaxy(), ItemID);
+    // Only the listing's owner: the seller, or the winner once an auction
+    // has ended (the Available Items and My Sales windows list by owner).
+    int8 sql[256];
+    sprintf(sql,"SELECT auction_id, bazaar_id, itemtype FROM %s.commerce_auction c  WHERE c.auction_id = %" PRIu64 " AND c.owner_id = %" PRIu64 "",mDatabase->galaxy(), ItemID, (*accIt).second->getCharId());
     asyncContainer = new TradeManagerAsyncContainer(TRMQuery_RetrieveAuction, client);
+    asyncContainer->AuctionID = ItemID;
     asyncContainer->BazaarID = TerminalID;
     mDatabase->executeSqlAsync(this, asyncContainer, sql);
     
@@ -1393,9 +1412,9 @@ void TradeManagerChatHandler::processBidAuctionMessage(Message* message,Dispatch
     TradeManagerAsyncContainer* asyncContainer;
 
     Player* player;
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end())
+    if(accIt != mChatManager->getPlayerAccountMap().end())
         player = (*accIt).second;
     else
     {
@@ -1440,9 +1459,10 @@ void TradeManagerChatHandler::processCancelLiveAuctionMessage(Message* message,D
 {
     TradeManagerAsyncContainer* asyncContainer;
 
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end()) {
+    // Only for a player logged in (this returned for every one of them).
+    if(accIt == mChatManager->getPlayerAccountMap().end()) {
 		return;
     }
 
@@ -1451,8 +1471,10 @@ void TradeManagerChatHandler::processCancelLiveAuctionMessage(Message* message,D
 
     //get all the bids on the auction and refunf the affected players
     //send the EMails
-    int8 sql[300];
-    sprintf(sql,"SELECT ch.id, ca.name, cbh.proxy_bid FROM %s.commerce_auction AS ca INNER JOIN %s.commerce_bidhistory AS cbh ON (cbh.bidder_name = ca.bidder_name)  INNER JOIN %s.characters AS ch ON (cbh.bidder_name = ch.firstname)  WHERE ca.auction_id = %" PRIu64 "",mDatabase->galaxy(),mDatabase->galaxy(),mDatabase->galaxy(),ItemID);
+    // Only the listing's owner. One row per bid, or one row with bidder 0
+    // when there are none; no row when the player doesn't own the listing.
+    int8 sql[512];
+    sprintf(sql,"SELECT COALESCE(ch.id, 0), ca.name, COALESCE(cbh.proxy_bid, 0) FROM %s.commerce_auction AS ca LEFT JOIN %s.commerce_bidhistory AS cbh ON (cbh.auction_id = ca.auction_id AND cbh.bidder_name = ca.bidder_name) LEFT JOIN %s.characters AS ch ON (cbh.bidder_name = ch.firstname) WHERE ca.auction_id = %" PRIu64 " AND ca.owner_id = %" PRIu64 "",mDatabase->galaxy(),mDatabase->galaxy(),mDatabase->galaxy(),ItemID,(*accIt).second->getCharId());
     asyncContainer = new TradeManagerAsyncContainer(TRMQuery_CancelAuction_BidderMail, client);
     asyncContainer->AuctionID = ItemID;
     mDatabase->executeSqlAsync(this,asyncContainer,sql);
@@ -1464,9 +1486,10 @@ void TradeManagerChatHandler::processGetAuctionDetails(Message* message,Dispatch
 {
     TradeManagerAsyncContainer* asyncContainer;
 
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end()) {
+    // Only for a player logged in (this returned for every one of them).
+    if(accIt == mChatManager->getPlayerAccountMap().end()) {
 		return;
     }
 
@@ -1491,9 +1514,9 @@ void TradeManagerChatHandler::processHandleopAuctionQueryHeadersMessage(Message*
     sprintf(sql,"SELECT c.auction_id, owner_id, c.bazaar_id, type, start, premium, category, itemtype, price, name, description, c.region_id, c.bidder_name, c.planet_id, firstname, bazaar_string, cbh.proxy_bid, cbh.max_bid FROM %s.commerce_auction c INNER JOIN %s.characters ch on (c.owner_id = ch.id) INNER join %s.commerce_bazaar cb ON (cb.bazaar_id = c.bazaar_id) left join %s.commerce_bidhistory cbh ON (cbh.bidder_name = c.bidder_name AND cbh.auction_id = c.auction_id) AND c.owner_id = ch.id  WHERE",mDatabase->galaxy(),mDatabase->galaxy(),mDatabase->galaxy(),mDatabase->galaxy());
 
     Player* player;
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end())
+    if(accIt != mChatManager->getPlayerAccountMap().end())
         player = (*accIt).second;
     else
     {
@@ -1536,13 +1559,13 @@ void TradeManagerChatHandler::processHandleopAuctionQueryHeadersMessage(Message*
     case TRMRegion:
     {
         //for now Planet
-        sprintf(query.RegionQuery," (c.region_id = %"PRIu32")",TerminalRegionbyID(query.vendorID));
+        sprintf(query.RegionQuery," (c.region_id = %" PRIu32")",TerminalRegionbyID(query.vendorID));
     }
     break;
 
     case TRMPlanet:
     {
-        sprintf(query.RegionQuery," (c.planet_id = %"PRIu32")",player->getPlanetId());
+        sprintf(query.RegionQuery," (c.planet_id = %" PRIu32")",player->getPlanetId());
 
     }
     break;
@@ -1564,14 +1587,14 @@ void TradeManagerChatHandler::processHandleopAuctionQueryHeadersMessage(Message*
     {
     case TRMVendor_AllAuctions: //open up bazaar and look at it without a category
     {
-        sprintf(query.WindowQuery," ((c.type = %"PRIu32") or (c.type = %"PRIu32"))", TRMVendor_Auction, TRMVendor_Instant);
+        sprintf(query.WindowQuery," ((c.type = %" PRIu32") or (c.type = %" PRIu32"))", TRMVendor_Auction, TRMVendor_Instant);
 
     }
     break;
 
     case TRMVendor_MySales: //what Im selling at the bazaar
     {
-        sprintf(query.WindowQuery," ((c.type = %"PRIu32") or (c.type = %"PRIu32"))AND", TRMVendor_Auction, TRMVendor_Instant);
+        sprintf(query.WindowQuery," ((c.type = %" PRIu32") or (c.type = %" PRIu32"))AND", TRMVendor_Auction, TRMVendor_Instant);
         int8 tmp[128];
         sprintf(tmp," (c.owner_id = %" PRIu64 ")",player->getCharId());
         strcat(query.WindowQuery,tmp);
@@ -1581,7 +1604,7 @@ void TradeManagerChatHandler::processHandleopAuctionQueryHeadersMessage(Message*
 
     case TRMVendor_MyBids: //auctions Im bidding on currently at the bazaar
     {
-        sprintf(query.WindowQuery," ((c.type = %"PRIu32") or (c.type = %"PRIu32")) AND",TRMVendor_Auction,TRMVendor_Instant);
+        sprintf(query.WindowQuery," ((c.type = %" PRIu32") or (c.type = %" PRIu32")) AND",TRMVendor_Auction,TRMVendor_Instant);
         int8 tmp[128],end[128],*sqlPointer;
         sprintf(tmp," (cbh.bidder_name = '");
         sqlPointer = tmp + strlen(tmp);
@@ -1597,21 +1620,23 @@ void TradeManagerChatHandler::processHandleopAuctionQueryHeadersMessage(Message*
     break;
     case TRMVendor_AvailableItems:
     {
-        sprintf(query.WindowQuery," (c.type = %"PRIu32") AND (c.owner_id = %" PRIu64 ") ",TRMVendor_Ended,player->getCharId());
+        sprintf(query.WindowQuery," (c.type = %" PRIu32") AND (c.owner_id = %" PRIu64 ") ",TRMVendor_Ended,player->getCharId());
 
 
     }
     break;
     case TRMVendor_Offers:
     {
-        sprintf(query.WindowQuery," (c.type = %"PRIu32") AND (c.bidder_name = %s) AND (c.bazaar_id = %" PRIu64 ")",TRMVendor_Offer,player->getName().getAnsi(),query.vendorID);
+        // The name was neither quoted nor escaped: a syntax error for every
+        // name. Names are at most 32 characters, so escaped they fit.
+        sprintf(query.WindowQuery," (c.type = %" PRIu32") AND (c.bidder_name = '%s') AND (c.bazaar_id = %" PRIu64 ")",TRMVendor_Offer,mDatabase->escapeString(player->getName().getAnsi()).c_str(),query.vendorID);
 
 
     }
     break;
     case TRMVendor_ForSale:
     {
-        sprintf(query.WindowQuery," ((c.type = %"PRIu32") or (c.type = %"PRIu32")) AND",TRMVendor_Auction,TRMVendor_Instant);
+        sprintf(query.WindowQuery," ((c.type = %" PRIu32") or (c.type = %" PRIu32")) AND",TRMVendor_Auction,TRMVendor_Instant);
         int8 tmp[128],end[128],*sqlPointer;
         sprintf(tmp," (c.bidder_name = '");
         sqlPointer = tmp + strlen(tmp);
@@ -1638,19 +1663,19 @@ void TradeManagerChatHandler::processHandleopAuctionQueryHeadersMessage(Message*
     {
         if ((category << 24) == 0)
         {
-            sprintf(query.CategoryQuery," ((c.category >> 8) = %"PRIu32")",(query.Category >> 8));
+            sprintf(query.CategoryQuery," ((c.category >> 8) = %" PRIu32")",(query.Category >> 8));
 
         }
         else
         {
             //were looking for a subcategory
-            sprintf(query.CategoryQuery," ((c.category) = %"PRIu32")",query.Category );
+            sprintf(query.CategoryQuery," ((c.category) = %" PRIu32")",query.Category );
         }
     }
     else sprintf(query.CategoryQuery," ");
 
     if (query.ItemTyp != 0) {
-        sprintf(query.ItemTypQuery," (c.itemtype = %"PRIu32")",query.ItemTyp);
+        sprintf(query.ItemTypQuery," (c.itemtype = %" PRIu32")",query.ItemTyp);
     }
     else
         sprintf(query.ItemTypQuery," ");
@@ -1658,7 +1683,7 @@ void TradeManagerChatHandler::processHandleopAuctionQueryHeadersMessage(Message*
     int8 Limit[64];
     uint32 StopTime;
     StopTime = (static_cast<uint32>(getGlobalTickCount()) / 1000);
-    sprintf(Limit," AND (c.start > %"PRIu32") LIMIT %u, %u", StopTime,query.start, query.start+100);
+    sprintf(Limit," AND (c.start > %" PRIu32") LIMIT %u, %u", StopTime,query.start, query.start+100);
 
     //region or bazaar id
 
@@ -1707,13 +1732,12 @@ void TradeManagerChatHandler::ProcessRequestTypeList(Message* message,DispatchCl
 {
     /*
     TradeManagerAsyncContainer* asyncContainer;
-    mPlayerAccountMap = mChatManager->getPlayerAccountMap();
 
     Player* player;
 
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end())
+    if(accIt != mChatManager->getPlayerAccountMap().end())
         player = (*accIt).second;
     else
     {
@@ -1764,13 +1788,12 @@ void TradeManagerChatHandler::ProcessRequestTypeList(Message* message,DispatchCl
 //=======================================================================================================================
 void TradeManagerChatHandler::processHandleIsVendorMessage(Message* message,DispatchClient* client)
 {
-    mPlayerAccountMap = mChatManager->getPlayerAccountMap();
 
     Player* player;
 
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end())
+    if(accIt != mChatManager->getPlayerAccountMap().end())
         player = (*accIt).second;
     else
     {
@@ -1822,7 +1845,7 @@ void TradeManagerChatHandler::handleCheckAuctions()
 {
     TradeManagerAsyncContainer* asyncContainer = new TradeManagerAsyncContainer(TRMQuery_ExpiredListing, NULL);
     uint32 time = static_cast<uint32>(getGlobalTickCount());
-    mDatabase->executeProcedureAsync(this, asyncContainer, "CALL %s.sp_BazaarAuctionFindExpired(%"PRIu32");", mDatabase->galaxy(),  time/1000);
+    mDatabase->executeProcedureAsync(this, asyncContainer, "CALL %s.sp_BazaarAuctionFindExpired(%" PRIu32");", mDatabase->galaxy(),  time/1000);
     
 }
 
@@ -1887,11 +1910,10 @@ void TradeManagerChatHandler::Process()
 //=======================================================================================================================
 void TradeManagerChatHandler::ProcessBankTip(Message* message,DispatchClient* client)
 {
-    mPlayerAccountMap = mChatManager->getPlayerAccountMap();
     Player* player;
-    PlayerAccountMap::iterator accIt = mPlayerAccountMap.find(client->getAccountId());
+    PlayerAccountMap::iterator accIt = mChatManager->getPlayerAccountMap().find(client->getAccountId());
 
-    if(accIt != mPlayerAccountMap.end())
+    if(accIt != mChatManager->getPlayerAccountMap().end())
         player = (*accIt).second;
     else
     {
@@ -1921,7 +1943,7 @@ void TradeManagerChatHandler::ProcessBankTip(Message* message,DispatchClient* cl
     }
     receiverName.convert(BSTRType_Unicode16);
 
-    gChatMessageLib->sendSystemMessageProper(player,0,L"","base_player","prose_tip_pass_self","","","",amount,"","",receiverName.getUnicode16(),0,0,0,"","","");
+    gChatMessageLib->sendSystemMessageProper(player,0,L"","base_player","prose_tip_pass_self","","","",amount,"","",receiverName.getUnicode16().c_str(),0,0,0,"","","");
 
     //send the respective sys messages
 

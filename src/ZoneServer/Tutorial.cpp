@@ -102,10 +102,11 @@ const uint64 StartingRoom = 2203318222960;
 const uint64 StartingRoom = 2203318222960LLU;
 #endif
 
-// This is a type of CDEF-Pistol
+// The weapon the Covard officer hands over: the noob CDEF pistol (An Empire
+// Divided p. 392: 50-80, 4 s), the one new characters start with
+// (migration 007), not the plain CDEF at the bottom of its crafting ranges.
 const uint32 DefaultQuestWeaponFamily = 10;
-// const uint32 DefaultQuestWeaponType = 2755;
-const uint32 DefaultQuestWeaponType = 2326; // A even more useless gun for the tutorial :)
+const uint32 DefaultQuestWeaponType = 2755;
 
 
 // const uint64 ItemOfficerRoom = (StartingRoom + 1);
@@ -169,7 +170,9 @@ void Tutorial::warpToStartingLocation(BString startingLocation)
     asContainer->mQueryType = TutorialQuery_PlanetLocation;
     asContainer->mId = mPlayerObject->getId();
 
-    (gWorldManager->getDatabase())->executeSqlAsync(this,asContainer,"SELECT planet_id, x, y, z FROM %s.starting_location WHERE location LIKE '%s'",gWorldManager->getDatabase()->galaxy(), startingLocation.getAnsi());
+    // The name comes from the client: escape it and match exactly.
+    std::string location = gWorldManager->getDatabase()->escapeString(startingLocation.getAnsi());
+    (gWorldManager->getDatabase())->executeSqlAsync(this,asContainer,"SELECT planet_id, x, y, z FROM %s.starting_location WHERE location = '%s'",gWorldManager->getDatabase()->galaxy(), location.c_str());
     
 }
 
@@ -212,6 +215,13 @@ void Tutorial::handleDatabaseJobComplete(void* ref,DatabaseResult* result)
     case TutorialQuery_PlanetLocation:
     {
         PlayerObject* player = dynamic_cast<PlayerObject*>(gWorldManager->getObjectById(asyncContainer->mId));
+        // An unknown starting location returns no row; reading it anyway sent
+        // the player to a garbage planet id.
+        if (!result || !result->getRowCount())
+        {
+            LOG(WARNING) << "Tutorial: unknown starting location for player " << asyncContainer->mId;
+            break;
+        }
         if (player)
         {
             DataBinding* binding = gWorldManager->getDatabase()->createDataBinding(4);
@@ -578,7 +588,7 @@ void Tutorial::startScript(void)
     Script* script = ScriptEngine::Init()->createScript();
     script->setPriority(0);
 
-    script->setFileName("script/TutorialPart_1_9.lua");
+    script->setFileName("script/tutorial/part1.lua");
     script->setTutorial(this);	// Dirty... I know..(eru)
 
     mPlayerScripts.push_back(script);
@@ -1123,6 +1133,5 @@ void Tutorial::sendStartingMails(void)
     }
     //sends the starting profession email
     message->SendNewbieMailMessage(mPlayerObject, subject, bodyDir, bodyStr);
-    message = NULL;
     delete message;
 }

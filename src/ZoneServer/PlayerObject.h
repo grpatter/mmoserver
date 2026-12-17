@@ -194,6 +194,25 @@ class PlayerObject : public CreatureObject
 
         uint8				getCsrTag(){ return mCsrTag; }
         void				setCsrTag(uint8 csrTag){ mCsrTag = csrTag; }
+        // A CSR's switch: creatures and NPCs do not notice or attack this
+        // player first, nor join a fight against it
+        // (character_csr_flags.npcs_ignore).
+        bool				isIgnoredByNpcs() const { return mNpcsIgnore != 0; }
+        // /setGodMode (character_csr_flags.god_level): a CSR above level 0
+        // shows GOD MODE, takes no damage and isn't attacked first by NPCs.
+        uint8				getGodLevel() const { return mGodLevel; }
+        void				setGodLevel(uint8 level) { mGodLevel = level; }
+        bool				isGod() const { return mCsrTag != 0 && mGodLevel != 0; }
+        void				setIgnoredByNpcs(bool ignored) { mNpcsIgnore = ignored ? 1 : 0; }
+        // A faction member's status (common::FactionStatus: on leave, covert,
+        // overt; character_faction_status, docs/FACTIONS.md).
+        uint8				getFactionStatus() const { return mFactionStatus; }
+        void				setFactionStatus(uint8 status) { mFactionStatus = status; }
+        // A timed change waiting (FactionManager::PendingChange) and when it
+        // is due (Unix seconds; character_faction_status.pending_*).
+        uint8				getFactionPending() const { return mFactionPending; }
+        uint64				getFactionPendingAt() const { return mFactionPendingAt; }
+        void				setFactionPending(uint8 change, uint64 at) { mFactionPending = change; mFactionPendingAt = at; }
 
         void				togglePlayerFlagOn(uint32 flag){ mPlayerFlags = mPlayerFlags | flag; }
         void				togglePlayerFlagOff(uint32 flag){ mPlayerFlags = mPlayerFlags & ~flag; }
@@ -357,12 +376,23 @@ class PlayerObject : public CreatureObject
         CraftingSession*	getCraftingSession(){ return mCraftingSession; }
         void				setCraftingSession(CraftingSession* craftingSession){ mCraftingSession = craftingSession; }
         void				prepareSchematicIds();
+
+        // The player's combat level (docs/COMBAT.md): from the private
+        // combat difficulty skill mod of the equipped weapon's kind, sent
+        // to the client, which rates a target's difficulty against it.
+        void				updateCombatLevel(bool sendDelta = true);
         void				addSchematicIds(Skill* skill);
         bool				checkSchematicId(uint64 id);
         SchematicsIdList*	getSchematicsIdList(){ return &mSchematicIdList; }
         SchematicsIdList*	getFilteredSchematicsIdList(){ return &mFilteredSchematicIdList; }
 
         SchematicsIdList*	getSchematicsAddList(){ return &mSchematicAddList; }
+
+        // Schematics a mission lends (crafting missions, KNOWN_ISSUES #28):
+        // kept in the list prepareSchematicIds builds from skills. Both send
+        // the player's new schematic list.
+        void				addMissionSchematic(uint64 id);
+        void				removeMissionSchematic(uint64 id);
 
         // groups
         PlayerList			getInRangeGroupMembers(bool self = false);
@@ -469,6 +499,7 @@ class PlayerObject : public CreatureObject
         ColorList			mIDColorList;
         SchematicsIdList	mSchematicAddList;
         SchematicsIdList	mSchematicIdList;
+        SchematicsIdList	mMissionSchematicIds;
         UIWindowList		mUIWindowList;
         XPCapList			mXpCapList;
         XPList				mXpList;
@@ -542,6 +573,11 @@ class PlayerObject : public CreatureObject
         int8				mBindPlanet;
         int8				mHomePlanet;
         uint8				mCsrTag;
+        uint8				mNpcsIgnore = 0;
+        uint8				mGodLevel = 1;
+        uint8				mFactionStatus = 0;
+        uint8				mFactionPending = 0;
+        uint64				mFactionPendingAt = 0;
         uint8				mFlourishCount;
         uint8				mHoloCharge; //thats the amount of charges our hologenerator has
         uint8				mNewPlayerExemptions;

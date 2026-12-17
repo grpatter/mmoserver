@@ -33,6 +33,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "EVWeapon.h"
 #include "EVPosture.h"
 #include "ObjectController.h"
+
+#include <algorithm>
 #include "ObjectControllerOpcodes.h"
 #include "ObjectControllerCommandMap.h"
 #include "objcontrollercommandmessage.h"
@@ -220,6 +222,42 @@ void ObjectController::clearQueues()
 }
 
 //=============================================================================
+
+void ObjectController::clearCombatQueue()
+{
+    if (mInUseCommandQueue)
+    {
+        // Mid-processing: done when the queue's pass ends.
+        mClearCombatQueue = true;
+        return;
+    }
+    mClearCombatQueue = false;
+
+    PlayerObject* player = dynamic_cast<PlayerObject*>(mObject);
+    CommandQueue::iterator cmdIt = mCommandQueue.begin();
+    while (cmdIt != mCommandQueue.end())
+    {
+        ObjControllerCommandMessage* cmdMsg = *cmdIt;
+        if (!cmdMsg->getCmdProperties() || !cmdMsg->getCmdProperties()->mAddToCombatQueue)
+        {
+            ++cmdIt;
+            continue;
+        }
+        if (player && cmdMsg->getSequence())
+        {
+            gMessageLib->sendCommandQueueRemove(cmdMsg->getSequence(), 0.0f, 0, 0, player);
+        }
+        if (Message* message = cmdMsg->getData())
+        {
+            message->setPendingDelete(true);
+        }
+        cmdIt = mCommandQueue.erase(cmdIt);
+        cmdMsg->~ObjControllerCommandMessage();
+        mCmdMsgPool.free(cmdMsg);
+    }
+}
+
+//=============================================================================
 //
 // process
 //
@@ -307,14 +345,25 @@ bool ObjectController::_processCommandQueue()
         {
         }
 
-        // see if we got something to execute yet
-        ObjControllerCommandMessage* cmdMsg = mCommandQueue.front();
-
-        // we might need to execute the command directly if it is part of the combat queue
-        // and our queue execution timer permits it
-        // or it is not part of the combat queue and can be executed directly in any case
-        if ((mNextCommandExecution <= currentTime) || !cmdMsg->getCmdProperties()->mAddToCombatQueue)
+        // The next command to run: the front one, unless it is a combat
+        // command still cooling down; then the first non-combat command
+        // behind it. Non-combat commands (look-ats, attribute requests...)
+        // waited behind combat cooldowns before, and in a long fight the
+        // queue overflowed ("Too many commands queued", KNOWN_ISSUES #5h).
+        auto isCombat = [] (ObjControllerCommandMessage* msg) {
+            return msg->getCmdProperties() && msg->getCmdProperties()->mAddToCombatQueue;
+        };
+        CommandQueue::iterator cmdIt = mCommandQueue.begin();
+        if (isCombat(*cmdIt) && mNextCommandExecution > currentTime)
         {
+            cmdIt = std::find_if(mCommandQueue.begin(), mCommandQueue.end(),
+                                 [&isCombat] (ObjControllerCommandMessage* msg) { return !isCombat(msg); });
+        }
+
+        if (cmdIt != mCommandQueue.end())
+        {
+            ObjControllerCommandMessage* cmdMsg = *cmdIt;
+
             if (cmdMsg->getCmdProperties()->mAddToCombatQueue)
             {
                 // Compensate combat command for any lag, i.e. command arriving late.
@@ -337,21 +386,9 @@ bool ObjectController::_processCommandQueue()
                 // Do not mess with cooldowns for non combat commands, those timer values are for preventing spam of the same message,
                 // and spam preventing is not implemented yet.
                 uint64 timeToNextCommand = 0;
-                if (cmdMsg->getCmdProperties()->mAddToCombatQueue)
-                {
-                    // Set up the cooldown time.
-                    if (mUnderrunTime < cmdProperties->mDefaultTime)
-                    {
-                        timeToNextCommand = (cmdProperties->mDefaultTime - mUnderrunTime);
-                        mUnderrunTime = 0;
-                    }
-                    else
-                    {
-                        // Compensate as much as we can.
-                        timeToNextCommand = cmdProperties->mDefaultTime / 2;
-                        mUnderrunTime -= timeToNextCommand;
-                    }
-                }
+                // An attack's cooldown comes from the combat rules (the
+                // weapon's speed); other combat commands use their own.
+                uint64 attackDelay = 0;
 
                 // keep a pointer to the start
                 uint16	paramsIndex = 0;
@@ -361,6 +398,11 @@ bool ObjectController::_processCommandQueue()
                 }
 
                 bool cmdExecutedOk = true;
+
+                // Handlers parse client-supplied text (e.g. with lexical_cast);
+                // malformed input must fail the command, not crash the zone.
+                try
+                {
 
                 // call the proper handler
                 switch(cmdProperties->mCmdGroup)
@@ -391,7 +433,9 @@ bool ObjectController::_processCommandQueue()
                             ((*it).second)(mObject, target, message, cmdProperties);
 
                             auto post_event = std::make_shared<PostCommandEvent>(mObject->getId());
-                            gEventDispatcher.Deliver(post_event);
+                            // Waited for, like the pre-command event: its
+                            // listeners must not run alongside the main loop.
+                            gEventDispatcher.Deliver(post_event).wait();
                         }
                     } else {
                         // Otherwise, process the old style handler.
@@ -407,6 +451,11 @@ bool ObjectController::_processCommandQueue()
                     }
                 }
                 break;
+                // Area attacks (command group 2: Point Blank Area, the spin
+                // attacks, the cones...) are attacks too; their area or cone
+                // comes from command_table.area_shape (CombatManager). They
+                // fell to the default case and were dropped without a word.
+                case ObjControllerCmdGroup_Area_Attack:
                 case ObjControllerCmdGroup_Attack:
                 {
                     // If player activated combat or me returning fire, the peace is ended, and auto-attack allowed.
@@ -417,7 +466,7 @@ bool ObjectController::_processCommandQueue()
                     // CreatureObject* creature = NULL;
                     if (targetId != 0)
                     {
-                        cmdExecutedOk = gCombatManager->handleAttack(player, targetId, cmdProperties);
+                        cmdExecutedOk = gCombatManager->handleAttack(player, targetId, cmdProperties, &attackDelay);
                         if (!cmdExecutedOk)
                         {
                             // We have lost our target.
@@ -458,14 +507,37 @@ bool ObjectController::_processCommandQueue()
 
                 default:
                 {
-					DLOG(WARNING) << "ObjectController::processCommandQueue: ObjControllerCmdGroup_Common Unhandled Cmd 0"<<cmdProperties->mCmdGroup <<" for "<<mObject->getId();
+					LOG(WARNING) << "ObjectController::processCommandQueue: command group " << static_cast<uint32>(cmdProperties->mCmdGroup)
+					             << " not handled, command 0x" << std::hex << command << std::dec << " from " << mObject->getId();
                 }
                 break;
+                }
+
+                }
+                catch(const std::exception& e)
+                {
+                    LOG(WARNING) << "ObjectController::processCommandQueue: command 0x" << std::hex << command << std::dec
+                                 << " from " << mObject->getId() << " failed: " << e.what();
+                    cmdExecutedOk = false;
                 }
 
                 // Do not mess with cooldowns for non combat commands...
                 if (cmdMsg->getCmdProperties()->mAddToCombatQueue)
                 {
+                    // Set up the cooldown time.
+                    uint64 cooldown = attackDelay ? attackDelay : cmdProperties->mDefaultTime;
+                    if (mUnderrunTime < cooldown)
+                    {
+                        timeToNextCommand = (cooldown - mUnderrunTime);
+                        mUnderrunTime = 0;
+                    }
+                    else
+                    {
+                        // Compensate as much as we can.
+                        timeToNextCommand = cooldown / 2;
+                        mUnderrunTime -= timeToNextCommand;
+                    }
+
                     if (cmdExecutedOk)
                     {
                         mNextCommandExecution = currentTime + timeToNextCommand;
@@ -501,15 +573,15 @@ bool ObjectController::_processCommandQueue()
             {
                 message->setPendingDelete(true);
             }
-            // Remove the command from queue. Note: pop() invokes object destructor.
-            mCommandQueue.pop_front();
+            // Remove the command from queue.
+            mCommandQueue.erase(cmdIt);
 
             // cmdMsg->~ObjControllerCommandMessage();
             mCmdMsgPool.free(cmdMsg);
         }
         else
         {
-            // Make it simple, the time was not up yet, just leave, let other instances have the cpu, and handle it the next cycle.
+            // Only combat commands waiting for their cooldown: handle them next cycle.
             break;
         }
 
@@ -526,6 +598,10 @@ bool ObjectController::_processCommandQueue()
     if (mRemoveCommandQueue)
     {
         this->clearQueues();
+    }
+    else if (mClearCombatQueue)
+    {
+        this->clearCombatQueue();
     }
     return ((!mCommandQueue.empty() ||  player->autoAttackEnabled())? true : false);
 }
@@ -849,11 +925,31 @@ bool ObjectController::_validateEnqueueCommand(uint32 &reply1,uint32 &reply2,uin
         PlayerObject* player = dynamic_cast<PlayerObject*>(mObject);
         if(this->getCommandQueue()->size() >= COMMAND_QUEUE_MAX_SIZE)
         {
+            // What filled the queue (KNOWN_ISSUES #5h): how many are combat
+            // commands, the front one, and how long until it may run.
+            uint32 combatCommands = 0;
+            for (ObjControllerCommandMessage* queued : mCommandQueue)
+            {
+                if (queued->getCmdProperties() && queued->getCmdProperties()->mAddToCombatQueue)
+                {
+                    ++combatCommands;
+                }
+            }
+            uint64 now = Anh_Utils::Clock::getSingleton()->getLocalTime();
+            ObjControllerCommandMessage* front = mCommandQueue.front();
+            LOG(WARNING) << "Command queue full for " << mObject->getId() << ": " << mCommandQueue.size()
+                         << " queued, " << combatCommands << " combat; front 0x" << std::hex << front->getOpcode() << std::dec
+                         << " (sequence " << front->getSequence() << "), next combat command in "
+                         << ((mNextCommandExecution > now) ? (mNextCommandExecution - now) : 0) << " ms"
+                         << (mTaskId ? "" : ", queue NOT scheduled") << "; dropping 0x" << std::hex << opcode << std::dec;
             gMessageLib->SendSystemMessage(::common::OutOfBand("client", "too_many_commands_queued_generic"),player);
             return(false);
         }
         if(!((*it)->validate(reply1,reply2,targetId,opcode,cmdProperties)))
         {
+            LOG(INFO) << "Command 0x" << std::hex << opcode << std::dec << " from " << mObject->getId()
+                      << " on " << targetId << " refused when queued (validator " << (it - mEnqueueValidators.begin())
+                      << ", replies " << reply1 << "/" << reply2 << ")";
             if(opcode == opOCRequestCraftingSession)
             {
                 gMessageLib->sendCraftAcknowledge(opCraftCancelResponse,0,0,player);
@@ -885,6 +981,9 @@ bool ObjectController::_validateProcessCommand(uint32 &reply1,uint32 &reply2,uin
     {
         if(!((*it)->validate(reply1,reply2,targetId,opcode,cmdProperties)))
         {
+            LOG(INFO) << "Command 0x" << std::hex << opcode << std::dec << " from " << mObject->getId()
+                      << " on " << targetId << " refused when run (validator " << (it - mProcessValidators.begin())
+                      << ", replies " << reply1 << "/" << reply2 << ")";
             PlayerObject* player = dynamic_cast<PlayerObject*>(mObject);
             if(opcode == opOCRequestCraftingSession)
             {
@@ -892,7 +991,8 @@ bool ObjectController::_validateProcessCommand(uint32 &reply1,uint32 &reply2,uin
             }
             // we still failed the check but we're not sending anything back
             // send this generic message
-            if(! (reply1 && reply2) )
+            // (the HAM check tells the player itself)
+            if(! (reply1 && reply2) && !dynamic_cast<PVHam*>(*it))
                 gMessageLib->SendSystemMessage(::common::OutOfBand("error_message", "wrong_state"), player);
             return(false);
         }

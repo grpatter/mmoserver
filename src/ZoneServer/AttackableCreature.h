@@ -76,6 +76,9 @@ public:
     virtual ~AttackableCreature();
     virtual void prepareCustomRadialMenu(CreatureObject* creatureObject, uint8 itemCount);
     virtual void handleObjectMenuSelect(uint8 messageType,Object* srcObject);
+
+    // Examine: the pre-CU creature fields only (KNOWN_ISSUES #49).
+    virtual void sendAttributes(PlayerObject* playerObject);
     // void setDeathEffect(uint32 effectId) {mDeathEffectId = effectId;}
 
     virtual void	addKnownObject(Object* object);
@@ -210,11 +213,39 @@ public:
     void	setLairId(uint64 lairId) {
         mLairId = lairId;
     }
+    // A brawler's Taunt landed: fight the taunter.
+    void	taunt(uint64 taunterId);
+    // A pack member of the same social group called for help: join its
+    // fight unless already fighting.
+    void	assistPack(uint64 targetId);
+    const std::string&	getSocialGroup(void) const { return mSocialGroup; }
+    // A corpse is harvested once (Scout, ScoutManager::handleHarvestCorpse).
+    bool	isHarvested(void) const { return mHarvested; }
+    void	setHarvested(void) { mHarvested = true; }
 
 
 private:
     // Default constructor, should not be used.
     AttackableCreature();
+
+    // The creature's decisions each tick (handleEvents): fight back, attack
+    // players that come close if aggressive, give up a fight too far from
+    // home, wake up and doze off as players come and go.
+    void	_think(void);
+    // The nearest player in range; players NPCs ignore (a CSR's switch) only
+    // when asked for, e.g. to wake the creature, not to pick a fight.
+    PlayerObject*		_nearestPlayer(float range, bool includeIgnored = false, bool factionEnemiesOnly = false);
+    uint64	_liveDefender(void);
+    bool	_withinLeash(CreatureObject* target) const;
+    float	_leash(void) const;
+    void	_startFight(uint64 targetId, bool callPack = true);
+    // Pack creatures bring their social group into the fight (p. 73).
+    void	_callPack(uint64 targetId);
+    // Roll health, action and mind within the guide's HAM range.
+    void	_rollHam(void);
+    void	_endFight(void);
+    void	_chase(void);
+    void	_walkTo(const glm::vec3& destination, float speed, uint64 periodMs);
 
     bool	needAssist(void);
     void	executeAssist(void);
@@ -368,6 +399,37 @@ public:
 
     // If creature should be "roaming" around when idle in the dormant queue.
     bool mIsRoaming;
+    glm::vec3 _worldToCell(const glm::vec3& world) const;
+    bool _sameBuilding(const Object* other) const;
+    AttackableCreature* _nearestEnemy(float range);
+    bool _inReach(CreatureObject* other) const;
+    // Whether nothing it knows of stands between it and the other (the
+    // terrain, outdoors; KNOWN_ISSUES #66).
+    bool _canSee(const CreatureObject* other) const;
+    // Points a walking step (roaming, going home) round the walls in the
+    // way to `destination`, keeping its length (pathfinding); true while
+    // it is going round them.
+    bool _steerRound(const glm::vec3& destination);
+    // Held at its leash (no step further without passing it): true. One
+    // that can't see its target there gives up after a while (8 s) and goes
+    // home, rather than standing at the leash's edge for good.
+    bool _heldAtLeash(bool seen);
+    uint64 mHeldAtLeashSince = 0;
+    // Chasing a target when either is indoors (pathfinding, indoors): by
+    // the building's doorways, cell to cell, and out of or into it.
+    void _chaseIndoors(CreatureObject* target);
+    // Out of the building it is in, by its doorways to the nearest door,
+    // toward `destination` (world); false if it can't be.
+    bool _stepOutside(const glm::vec3& destination);
+    bool mDetouring = false;
+    int32 mDetourSteps = 0;
+    // The chase's last way round (pathfinding), kept a while so it isn't
+    // worked out again at every step: the point, what it was for, when.
+    glm::vec3 mChaseCorner;
+    glm::vec3 mChaseCornerFor;
+    uint64 mChaseCornerAt = 0;
+    CreatureObject* _nearestReachable(void);
+    bool mFixedInPlace = false;	// in a cell or at a lair's own height: no roaming or chasing
 
     // If the creature moves forward to the target and stalk him to his "max stalk range".
     bool mIsStalker;
@@ -417,6 +479,9 @@ public:
     float mStalkerDistanceMax;
 
     bool mIsGroupAssist;
+    std::string mSocialGroup;
+    std::vector<std::string> mEnemySocialGroups;	// lair_enemies: a battle
+    bool mHarvested = false;
 
 
 private:

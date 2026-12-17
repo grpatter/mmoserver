@@ -213,7 +213,7 @@ void ChatServer::Process()
 void ChatServer::_updateDBServerList(uint32 status)
 {
     // Update the DB with our status.  This must be synchronous as the connection server relies on this data.
-    mDatabase->executeProcedureAsync(0, 0, "CALL %s.sp_ServerStatusUpdate('chat', %u, '%s', %u);", mDatabase->galaxy(),  status, mRouterService->getLocalAddress(), mRouterService->getLocalPort()); // SQL - Update server status
+    mDatabase->destroyResult(mDatabase->executeProcedure("CALL %s.sp_ServerStatusUpdate('chat', %u, '%s', %u);", mDatabase->galaxy(),  status, mRouterService->getLocalAddress(), mRouterService->getLocalPort())); // SQL - Update server status
  
 }
 
@@ -286,8 +286,7 @@ int main(int argc, char* argv[])
 					break;
 			}
 
-			boost::this_thread::sleep(boost::posix_time::milliseconds(2));
-		//	usleep(2000);
+			boost::this_thread::sleep(boost::posix_time::milliseconds(1));
 		}
 
 		// Shutdown things

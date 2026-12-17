@@ -36,6 +36,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "MessageLib/MessageLib.h"
 
 #include "DatabaseManager/Database.h"
+#include "ScriptEngine/ScriptEngine.h"
 
 
 // TODO: Make this a Var when we start use the 20% discount from player city with "Clone Lab" specializations.
@@ -95,6 +96,8 @@ void CloningTerminal::handleObjectMenuSelect(uint8 messageType,Object* srcObject
 
                         // Clone location successfully updated
                         gMessageLib->SendSystemMessage(::common::OutOfBand("base_player", "clone_success"), playerObject);
+
+                        gScriptEngine->raiseEvent(ScriptEvent("clone_saved", getId(), playerObject->getId()));
 
                         // Inform Tutorial about the cloning.
                         playerObject->getTutorial()->tutorialResponse("cloneDataSaved");
@@ -179,9 +182,11 @@ void CloningTerminal::handleUIEvent(uint32 action,int32 element,BString inputStr
                 const glm::vec3& bindPosition = gWorldManager->getObjectById(playerObject->getPreDesignatedCloningFacilityId())->mPosition;
                 playerObject->setBindCoords(bindPosition);
 
-                int8 sql[128];
-                sprintf(sql,"call %s.sp_CharacterCreateClone(%" PRIu64 ",%" PRIu64 ")",gWorldManager->getDatabase(), playerObject->getId(),playerObject->getPreDesignatedCloningFacilityId());
-                (gWorldManager->getDatabase())->executeProcedureAsync(NULL, NULL, sql);
+                // The schema name, not the Database pointer: the pointer made
+                // the CALL invalid SQL, which stopped the server.
+                Database* db = gWorldManager->getDatabase();
+                db->executeProcedureAsync(NULL, NULL, "CALL %s.sp_CharacterCreateClone(%" PRIu64 ",%" PRIu64 ")",
+                                          db->galaxy(), playerObject->getId(), playerObject->getPreDesignatedCloningFacilityId());
 
 
                 // Clone location successfully updated

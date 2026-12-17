@@ -26,12 +26,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "CreatureObject.h"
+#include "Utils/logger.h"
 #include "AttackableCreature.h"
 #include "AttackableStaticNpc.h"
 #include "Buff.h"
 #include "BuildingObject.h"
 #include "EntertainerManager.h"
 #include "IncapRecoveryEvent.h"
+#include "CombatManager.h"
 #include "PlayerObject.h"
 #include "StateManager.h"
 #include "SpawnPoint.h"
@@ -49,9 +51,15 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "Common/EventDispatcher.h"
 
 #include "Utils/clock.h"
+#include "ScriptEngine/ScriptEngine.h"
 
 #include "Utils/rand.h"
+#include <algorithm>
 #include <cfloat>
+#include <cstring>
+#include "NpcManager.h"
+#include "LairObject.h"
+#include "LootManager.h"
 
 using ::common::IEventPtr;
 using ::common::EventDispatcher;
@@ -190,6 +198,23 @@ void CreatureObject::prepareSkillCommands()
             ++scIt;
         }
         ++skillIt;
+    }
+
+    // A CSR account's characters have the admin command, which the client
+    // needs to send the admin commands (/kill).
+    if (PlayerObject* player = dynamic_cast<PlayerObject*>(this))
+    {
+        if (player->getCsrTag())
+        {
+            int32 adminId = gSkillManager->getSkillCmdIdByName("admin");
+            if (adminId > 0 && std::find(mSkillCommands.begin(), mSkillCommands.end(), static_cast<uint32>(adminId)) == mSkillCommands.end())
+            {
+                mSkillCommands.push_back(static_cast<uint32>(adminId));
+                mSkillCommandMap.insert(std::make_pair(BString("admin").getCrc(), (void*)0));
+            }
+            LOG(INFO) << "CSR " << getId() << ": admin commands " << (adminId > 0 ? "granted" : "not found (no 'admin' skill command)")
+                      << ", god level " << static_cast<int>(player->getGodLevel());
+        }
     }
 }
 
@@ -712,7 +737,13 @@ void CreatureObject::incap()
             mFirstIncapTime = localTime;
         }
         // reset the counter if the reset time has passed
-        else if(mIncapCount != 0 && (localTime - mFirstIncapTime) >= gWorldConfig->getIncapResetTime() * 1000)
+        // (the combat rules' incap window, else the server's setting)
+        int incapWindow = 0;
+        if (!gCombatManager || !gCombatManager->rules().incapWindow(incapWindow) || incapWindow <= 0)
+        {
+            incapWindow = gWorldConfig->getIncapResetTime();
+        }
+        if(mIncapCount && (localTime - mFirstIncapTime) >= static_cast<uint64>(incapWindow) * 1000)
         {
             mIncapCount = 0;
             mFirstIncapTime = localTime;
@@ -727,6 +758,7 @@ void CreatureObject::incap()
         if (player)
         {
             player->disableAutoAttack();
+            player->getController()->clearCombatQueue();
         }
         //See if our player is mounted -- if so dismount him
         if(player->checkIfMounted())
@@ -740,16 +772,28 @@ void CreatureObject::incap()
 
         }
 
-        // advance incaps counter
-        uint32 configIncapCount = gWorldConfig->getConfiguration<uint32>("Player_Incapacitation",3);
-        if(++mIncapCount < (uint8)configIncapCount)
+        // advance incaps counter; the combat rules say whether this incap
+        // kills and how long it lasts, else the server's settings do
+        ++mIncapCount;
+        bool incapKills = false;
+        int incapSeconds = 0;
+        if (!gCombatManager || !gCombatManager->rules().incap(mIncapCount, incapKills, incapSeconds))
+        {
+            incapKills = mIncapCount >= (uint8)gWorldConfig->getConfiguration<uint32>("Player_Incapacitation",3);
+            incapSeconds = gWorldConfig->getBaseIncapTime();
+        }
+        if(!incapKills)
         {
             // update the posture and locomotion
+            // Clear the states before the posture blocks changes (as at death).
+            states.unblock();
+            states.clearAllStates();
+            gMessageLib->sendStateUpdate(this);
             gStateManager.setCurrentPostureState(this, CreaturePosture_Incapacitated);
-            gStateManager.setCurrentActionState(this, CreatureState_ClearState);
 
             // send timer updates
-            mCurrentIncapTime = gWorldConfig->getBaseIncapTime() * 1000;
+            mCurrentIncapTime = static_cast<uint64>(incapSeconds) * 1000;
+            LOG(INFO) << "Player " << getId() << " incapacitated (" << static_cast<int>(mIncapCount) << " in the window) for " << incapSeconds << " s";
             gMessageLib->sendIncapTimerUpdate(this);
 
             // schedule recovery event
@@ -792,8 +836,11 @@ void CreatureObject::incap()
 
 //=============================================================================
 
-void CreatureObject::die()
+void CreatureObject::die(uint64 killerId)
 {
+    gScriptEngine->raiseEvent(ScriptEvent("creature_died", getId(), killerId)
+        .set("is_player", (dynamic_cast<PlayerObject*>(this) != NULL) ? 1.0 : 0.0));
+
     mIncapCount			= 0;
     mCurrentIncapTime	= 0;
     mFirstIncapTime		= 0;
@@ -804,6 +851,7 @@ void CreatureObject::die()
     {
         gMessageLib->SendSystemMessage(::common::OutOfBand("base_player", "victim_dead"), player);
         player->disableAutoAttack();
+        player->getController()->clearCombatQueue();
     }
 
     // reset ham regeneration
@@ -813,9 +861,14 @@ void CreatureObject::die()
 
     updateMovementProperties();
 
+    // Clear the states (combat and the rest) directly: incapacitation and
+    // the Dead posture block every state change, so asking the state
+    // manager was refused ("You cannot transition from this Action state")
+    // and the corpse stayed in combat, unable to /peace.
+    states.unblock();
+    states.clearAllStates();
+    gMessageLib->sendStateUpdate(this);
     gStateManager.setCurrentPostureState(this, CreaturePosture_Dead);
-    // clear states
-    gStateManager.setCurrentActionState(this, CreatureState_ClearState);
 
     //gMessageLib->sendPostureAndStateUpdate(this);
 
@@ -854,65 +907,71 @@ void CreatureObject::die()
             defenderIt = mDefenders.erase(defenderIt);
         }
 
-        // bring up the clone selection window
-        ObjectSet inRangeBuildings;
+        // bring up the clone selection window: the player's stored clone
+        // (bind) first, then every cloning facility on the planet, nearest
+        // first, each named by its town and distance (as pre-CU: the
+        // player chose where to clone, the stored clone at the top).
+        ObjectSet facilities;
         BStringVector buildingNames;
         std::vector<BuildingObject*> buildings;
-        BuildingObject*	nearestBuilding = NULL;
+
+        // All of the planet's, as a player can die further than any search
+        // range from one.
+        gWorldManager->getCloningFacilities(&facilities);
+
+        const glm::vec3 position = player->getWorldPosition();
+        std::vector<std::pair<float, BuildingObject*> > byDistance;
         BuildingObject* preDesignatedBuilding = NULL;
-
-        // Search for cloning facilities.
-        gSpatialIndexManager->getObjectsInRange(this,&inRangeBuildings,ObjType_Building,8192, false);
-
-        ObjectSet::iterator buildingIt = inRangeBuildings.begin();
-
-        while (buildingIt != inRangeBuildings.end())
+        for (Object* object : facilities)
         {
-            BuildingObject* building = dynamic_cast<BuildingObject*>(*buildingIt);
-            if (building)
+            BuildingObject* building = dynamic_cast<BuildingObject*>(object);
+            if (!building || !building->getSpawnPoints()->size())
             {
-                // Do we have any personal clone location?
-                if (building->getId() == player->getPreDesignatedCloningFacilityId())
-                {
-                    preDesignatedBuilding = building;
-                }
-
-                if (building->getBuildingFamily() == BuildingFamily_Cloning_Facility)
-                {
-                    // TODO: This code is not working as intended if player dies inside, since buildings use world coordinates and players inside have cell coordinates.
-                    // Tranformation is needed before the correct distance can be calculated.
-                    if(!nearestBuilding	||
-                        (nearestBuilding != building && (glm::distance(mPosition, building->mPosition) < glm::distance(mPosition, nearestBuilding->mPosition))))
-                    {
-                        nearestBuilding = building;
-                    }
-                }
+                continue;
             }
-            ++buildingIt;
-        }
-
-        if (nearestBuilding)
-        {
-            if (nearestBuilding->getSpawnPoints()->size())
+            if (building->getId() == player->getPreDesignatedCloningFacilityId())
             {
-                // buildingNames.push_back(nearestBuilding->getRandomSpawnPoint()->mName.getAnsi());
-                // buildingNames.push_back("Closest Cloning Facility");
-                buildingNames.push_back("@base_player:revive_closest");
-                buildings.push_back(nearestBuilding);
-
-                // Save nearest building in case we need to clone when reviev times out.
-                player->saveNearestCloningFacility(nearestBuilding);
+                preDesignatedBuilding = building;
             }
+            byDistance.push_back(std::make_pair(glm::distance(position, building->mPosition), building));
         }
+        std::sort(byDistance.begin(), byDistance.end(),
+                  [] (const std::pair<float, BuildingObject*>& a, const std::pair<float, BuildingObject*>& b) { return a.first < b.first; });
 
         if (preDesignatedBuilding)
         {
-            if (preDesignatedBuilding->getSpawnPoints()->size())
+            buildingNames.push_back("@base_player:revive_bind");
+            buildings.push_back(preDesignatedBuilding);
+        }
+
+        for (const std::pair<float, BuildingObject*>& entry : byDistance)
+        {
+            std::string town = NpcManager::Instance()->nearestCityName(entry.second->mPosition, 500.0f);
+            if (town.empty())
             {
-                // buildingNames.push_back("Pre-Designated Facility");
-                buildingNames.push_back("@base_player:revive_bind");
-                buildings.push_back(preDesignatedBuilding);
+                town = "Cloning Facility";
             }
+            char label[160];
+            if (entry.first < 1000.0f)
+            {
+                snprintf(label, sizeof(label), "%s (%d m)", town.c_str(), static_cast<int>(entry.first));
+            }
+            else
+            {
+                snprintf(label, sizeof(label), "%s (%.1f km)", town.c_str(), entry.first / 1000.0f);
+            }
+            if (entry.second == preDesignatedBuilding)
+            {
+                snprintf(label + strlen(label), sizeof(label) - strlen(label), " - stored clone");
+            }
+            buildingNames.push_back(label);
+            buildings.push_back(entry.second);
+        }
+
+        if (byDistance.size())
+        {
+            // Save nearest building in case we need to clone when revive times out.
+            player->saveNearestCloningFacility(byDistance.front().second);
         }
 
         if (buildings.size())
@@ -935,14 +994,49 @@ void CreatureObject::die()
         // this->prepareCustomRadialMenu(this,0);
 
         //
+        // The players who fought me.
+        std::vector<uint64> opponents;
+        for (uint64 defenderId : mDefenders)
+        {
+            if (dynamic_cast<PlayerObject*>(gWorldManager->getObjectById(defenderId)))
+            {
+                opponents.push_back(defenderId);
+            }
+        }
+
         // update defender lists
         ObjectIDList::iterator defenderIt = mDefenders.begin();
 
         while(defenderIt != mDefenders.end())
         {
             // This may be optimized, but rigth now THIS code does the job.
+            size_t before = mDefenders.size();
             this->makePeaceWithDefender(*defenderIt);
+            if (mDefenders.size() == before)
+            {
+                // It stayed on the list: take it off here, or this loops for ever.
+                mDefenders.erase(mDefenders.begin());
+            }
             defenderIt = mDefenders.begin();
+        }
+
+        // A player with nobody left to fight leaves combat as with /peace:
+        // without this, auto-attack and the combat target stayed and the
+        // client stayed in combat mode (KNOWN_ISSUES #5i).
+        for (uint64 opponentId : opponents)
+        {
+            PlayerObject* opponent = dynamic_cast<PlayerObject*>(gWorldManager->getObjectById(opponentId));
+            if (opponent && opponent->getDefenders()->empty())
+            {
+                opponent->setCombatTargetId(0);
+                opponent->disableAutoAttack();
+                gStateManager.setCurrentActionState(opponent, CreatureState_Peace);
+                if (opponent->isConnected())
+                {
+                    gMessageLib->sendBaselinesCREO_6(opponent, opponent);
+                    gMessageLib->sendEndBaselines(opponent->getPlayerObjId(), opponent);
+                }
+            }
         }
 
         // I'm dead. De-spawn after "loot-timer" has expired, if any.
@@ -975,6 +1069,20 @@ void CreatureObject::die()
         {
             // Give XP to the one(s) attacking me.
             npc->updateAttackersXp();
+
+            // A lair in waves hears of the death now, not when the corpse goes.
+            if (AttackableCreature* creature = dynamic_cast<AttackableCreature*>(npc))
+            {
+                // Its loot, into the corpse (LootManager).
+                if (gLootManager)
+                {
+                    gLootManager->dropLoot(creature);
+                }
+                if (LairObject* lair = dynamic_cast<LairObject*>(gWorldManager->getObjectById(creature->getLairId())))
+                {
+                    lair->creatureDied(getId());
+                }
+            }
         }
 
         // Put this creature in the pool of delayed destruction.
@@ -1325,10 +1433,17 @@ void CreatureObject::makePeaceWithDefender(uint64 defenderId)
             return;
         }
     }
-    else
+    else if (!defenderCreature)
     {
+        // Gone: just take it off my list. (Returning with an entry still
+        // listed left die()'s "until the list is empty" loop going for ever.)
+        this->removeDefenderAndUpdateList(defenderId);
         return;
     }
+    // An npc (a battle: npcs fighting npcs) goes the common way below: each
+    // off the other's list, and peace for whichever has no one left. It used
+    // to return here with the npc still listed, and the zone hung at the
+    // first battle death.
 
     // Remove defender from my list.
     if (defenderCreature)

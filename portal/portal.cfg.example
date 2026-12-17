@@ -1,0 +1,74 @@
+# MMOServer portal settings. install.sh writes portal.cfg from this file;
+# portal.cfg is not in version control. Another location can be given with
+# the PORTAL_CONFIG environment variable.
+
+[portal]
+# Name shown in the page header and in emails.
+site_name = MMOServer Portal
+# The address players reach the portal at, used in password reset links.
+base_url = http://127.0.0.1:8080
+# The look: a folder in mmoportal/static/themes (default, rebellion). A
+# theme is a portal.css, with favicon.svg, favicon.ico and
+# apple-touch-icon.png if it has icons. Copy one to make your own.
+theme = default
+# The community's main site (e.g. a landing page), linked from the header
+# and footer. Empty: no link.
+home_url =
+# Signs session cookies. install.sh generates one; keep it secret.
+secret_key =
+# open: anyone can create a game account here. closed: only staff can.
+registration = closed
+# true when the portal is served over HTTPS (it should be on the internet).
+secure_cookies = false
+# true when nginx or another reverse proxy sits in front of the portal and
+# sets X-Forwarded-For / X-Forwarded-Proto. Leave false otherwise, or
+# clients could choose the address that rate limits are counted against.
+behind_proxy = false
+# Minutes a password reset link stays valid.
+reset_link_minutes = 60
+
+[database]
+host = 127.0.0.1
+port = 3306
+# A Unix socket instead of host and port, e.g. /run/mysqld/mysqld.sock
+socket =
+user = swganh_portal
+password =
+# The game's database (accounts, characters) and the portal's own one
+# (roles, permissions, reset links, audit log).
+game_database = swganh
+portal_database = swganh_portal
+
+[mail]
+# Leave smtp_host empty to send no email: password reset links are then
+# written to the portal's log for an admin to pass on.
+smtp_host =
+smtp_port = 587
+# none, starttls or ssl
+security = starttls
+user =
+password =
+from_address = portal@example.com
+
+[status]
+# GET /api/status tells a landing page whether the galaxy is up (JSON).
+# The galaxy's id: ClusterId in the ConnectionServer's config.
+galaxy_id = 2
+# Origins allowed to read it from a browser, comma separated, e.g.
+# https://swg-rebellion.com,https://www.swg-rebellion.com. Empty: same origin
+# only. * lets any site read it.
+allow_origin =
+# Seconds an answer is reused, so visitors don't each cost a query.
+cache_seconds = 15
+# server.sh's pid folder, build/linux-release/bin/run (or linux-debug). Set,
+# a server whose process is gone counts as offline even if the database
+# still says online (the database keeps a crashed server's last state).
+server_run_dir =
+
+[forum]
+# One account for the game, the portal and a phpBB forum: the forum's
+# MMOServer sign-in extension (portal/phpbb/) checks usernames and
+# passwords here. Set a long random secret, the same in the forum's ACP,
+# e.g. from: python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+# Empty: the forum API is off.
+shared_secret =

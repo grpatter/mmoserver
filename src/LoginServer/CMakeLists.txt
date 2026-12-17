@@ -1,10 +1,11 @@
 include(MMOServerExecutable)
 
 AddMMOServerExecutable(LoginServer
-    MMOSERVER_DEPS 
-        DatabaseManager    
-        NetworkManager           
+    MMOSERVER_DEPS
         Utils
         Common
+        DatabaseManager
+        NetworkManager
+    LIBRARIES
+        mmo::sodium
 )
-TARGET_LINK_LIBRARIES(LoginServer "-lrt -lpthread")

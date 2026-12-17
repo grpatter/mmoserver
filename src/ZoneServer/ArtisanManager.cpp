@@ -75,6 +75,21 @@ using std::stringstream;
 using common::SimpleEvent;
 using common::EventType;
 
+//======================================================================================================================
+//
+// The current resource on this planet with the name the client sent, or NULL.
+// The name can also be a resource that is not (or no longer) current here,
+// which is not a CurrentResource.
+//
+static CurrentResource* getCurrentResourceByName(const BString& name)
+{
+    Resource* resource = gResourceManager->getResourceByNameCRC(name.getCrc());
+    if(!resource || !resource->getCurrent())
+        return NULL;
+
+    return static_cast<CurrentResource*>(resource);
+}
+
 ArtisanManager::ArtisanManager(): mSurveyMindCost(0),mSampleActionCost(0) {}
 ArtisanManager::~ArtisanManager() {}
 
@@ -109,7 +124,8 @@ bool ArtisanManager::handleRequestSurvey(Object* playerObject,Object* target,Mes
     }
     if(player->getSamplingState())
     {
-        gMessageLib->SendSystemMessage(::common::OutOfBand("error_message", "survey_sample"), player);
+        // survey_sample is not in the client's error_message: its nearest.
+        gMessageLib->SendSystemMessage(::common::OutOfBand("error_message", "survey_cant"), player);
         return false;
     }
 	// checks if we are in combat, dead or incapacitated
@@ -126,7 +142,7 @@ bool ArtisanManager::handleRequestSurvey(Object* playerObject,Object* target,Mes
     message->getStringUnicode16(resourceName);
     resourceName.convert(BSTRType_ANSI);
 
-    resource = reinterpret_cast<CurrentResource*>(gResourceManager->getResourceByNameCRC(resourceName.getCrc()));
+    resource = getCurrentResourceByName(resourceName);
 
     if(tool && resource)
     {
@@ -246,7 +262,7 @@ bool ArtisanManager::handleRequestCoreSample(Object* player,Object* target, Mess
     message->getStringUnicode16(resourceName);
     resourceName.convert(BSTRType_ANSI);
 
-    resource = reinterpret_cast<CurrentResource*>(gResourceManager->getResourceByNameCRC(resourceName.getCrc()));
+    resource = getCurrentResourceByName(resourceName);
 
     if(resource == NULL || tool == NULL)
     {
@@ -677,8 +693,10 @@ void	ArtisanManager::finishSampling(PlayerObject* player, CurrentResource* resou
                     resCont->setAmount(maxAmount);
 
                     gMessageLib->sendResourceContainerUpdateAmount(resCont,player);
+                    // The container is full: its maximum, not the overflowing
+                    // total (KNOWN_ISSUES #26); the rest goes in a new one.
                     stringstream query_stream;
-                    query_stream << "UPDATE "<<gWorldManager->getDatabase()->galaxy()<<".resource_containers SET amount=" << newAmount
+                    query_stream << "UPDATE "<<gWorldManager->getDatabase()->galaxy()<<".resource_containers SET amount=" << maxAmount
                                  << " WHERE id=" << resCont->getId();
                     gWorldManager->getDatabase()->executeAsyncSql(query_stream);
                     gObjectFactory->requestNewResourceContainer(inventory,resource->getId(),inventory->getId(),99,selectedNewAmount);
@@ -709,6 +727,15 @@ bool	ArtisanManager::stopSampling(PlayerObject* player, CurrentResource* resourc
     {
         stop = true;
     }
+    // the resource expired while sampling; stop now, before the combat
+    // check below, which would otherwise keep the sample going
+    else if(!resource->getCurrent())
+    {
+        gMessageLib->SendSystemMessage(::common::OutOfBand("ui","survey_noresource"), player);
+        player->setSamplingState(false);
+        gStateManager.setCurrentPostureState(player, CreaturePosture_Upright);
+        return true;
+    }
     // you can't take sample while under attack!
     if(player->states.checkState(CreatureState_Combat))
     {
@@ -723,14 +750,14 @@ bool	ArtisanManager::stopSampling(PlayerObject* player, CurrentResource* resourc
     Inventory* inventory = dynamic_cast<Inventory*>(player->getEquipManager()->getEquippedObject(CreatureEquipSlot_Inventory));
     if(!inventory)
     {
-        gMessageLib->SendSystemMessage(::common::OutOfBand("error_message", "sample_gone"), player);
+        gMessageLib->SendSystemMessage(::common::OutOfBand("error_message", "survey_cant"), player);
         stop = true;
     }
 
     tool		= dynamic_cast<SurveyTool*>(inventory->getObjectById(tool->getId()));
     if(!tool)
     {
-        gMessageLib->SendSystemMessage(::common::OutOfBand("error_message", "sample_gone"), player);
+        gMessageLib->SendSystemMessage(::common::OutOfBand("error_message", "survey_cant"), player);
         stop = true;
     }
 
@@ -790,7 +817,9 @@ void ArtisanManager::surveyEvent(PlayerObject* player, CurrentResource* resource
                 datapad->requestNewWaypoint("Resource Survey", glm::vec3(highestDist.position.x,0.0f,highestDist.position.z),static_cast<uint16>(gWorldManager->getZoneId()),Waypoint_blue);
             }
 
-            gMissionManager->checkSurveyMission(player,resource,highestDist);
+            if(gMissionManager) {
+                gMissionManager->checkSurveyMission(player,resource,highestDist);
+            }
         }
     }
 

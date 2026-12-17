@@ -27,6 +27,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "ContainerManager.h"
 #include "WorldManager.h"
+#include "WanderManager.h"
 
 #include <cassert>
 
@@ -49,6 +50,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "CellObject.h"
 #include "Datapad.h"
 #include "HouseObject.h"
+#include "StructureManager.h"
 #include "PlayerObject.h"
 #include "CharacterLoginHandler.h"
 #include "Container.h"
@@ -182,6 +184,11 @@ bool WorldManager::addObject(Object* object,bool manual)
 
 			mWorldScriptsListener.handleScriptEvent("onPlayerEntered",params.str().c_str());
 
+			gScriptEngine->raiseEvent(ScriptEvent("player_entered_zone", player->getId())
+				.set("player_name", std::string(player->getFirstName().getAnsi()))
+				.set("planet", std::string(getPlanetNameThis()))
+				.set("players", static_cast<double>(mPlayerAccMap.size())));
+
 		}
 		break;
 
@@ -203,6 +210,17 @@ bool WorldManager::addObject(Object* object,bool manual)
 			
 			//create the building in the world
 			gSpatialIndexManager->createInWorld(object);
+
+			// and the NPCs that were loaded in its cells
+			if(building)
+				gSpatialIndexManager->addCellCreaturesToGrid(building);
+
+			// a house's sign by the door (KNOWN_ISSUES #30)
+			if(HouseObject* house = dynamic_cast<HouseObject*>(object))
+			{
+				if(gStructureManager)
+					gStructureManager->spawnHouseSign(house);
+			}
 		}
 		break;
 
@@ -229,6 +247,15 @@ bool WorldManager::addObject(Object* object,bool manual)
 
 			if(creature->getCreoGroup() == CreoGroup_Shuttle)
 				mShuttleList.push_back(dynamic_cast<Shuttle*>(creature));
+
+			// City droids wander (WanderManager).
+			if (NPCObject* npc = dynamic_cast<NPCObject*>(creature))
+			{
+				if (npc->getNpcFamily() == NpcFamily_Filler)
+				{
+					gWanderManager->add(npc);
+				}
+			}
 
 			//create the creature in the world
 			gSpatialIndexManager->createInWorld(creature);
@@ -303,7 +330,7 @@ void WorldManager::destroyObject(Object* object)
 				std::vector<BuildingObject*>	buildings;
 				BuildingObject*					nearestBuilding = NULL;
 
-				gSpatialIndexManager->getObjectsInRange(object,&inRangeBuildings,ObjType_Building,8192,false);
+				gWorldManager->getCloningFacilities(&inRangeBuildings);
 
 				ObjectSet::iterator buildingIt = inRangeBuildings.begin();
 
@@ -349,6 +376,11 @@ void WorldManager::destroyObject(Object* object)
                     << " " << static_cast<uint32>(mPlayerAccMap.size());
 
 			mWorldScriptsListener.handleScriptEvent("onPlayerLeft",params.str().c_str());
+
+			gScriptEngine->raiseEvent(ScriptEvent("player_left_zone", player->getId())
+				.set("player_name", std::string(player->getFirstName().getAnsi()))
+				.set("planet", std::string(getPlanetNameThis()))
+				.set("players", static_cast<double>(mPlayerAccMap.size())));
 			
 			delete player->getClient();
 			
@@ -366,6 +398,27 @@ void WorldManager::destroyObject(Object* object)
 
 			// remove any timers we got running
 			removeCreatureHamToProcess(creature->getHam()->getTaskId());
+
+			// A corpse's unlooted items (temporary, LootManager) go with it:
+			// they are in the object map only, not the database.
+			if (Inventory* inventory = dynamic_cast<Inventory*>(creature->getEquipManager()->getEquippedObject(CreatureEquipSlot_Inventory)))
+			{
+				ObjectIDList leftover = *inventory->getObjects();
+				for (uint64 itemId : leftover)
+				{
+					if (Object* item = getObjectById(itemId))
+					{
+						inventory->removeObject(item);
+						destroyObject(item);
+					}
+				}
+			}
+
+			// Take the creature out of the world: off the grid, out of its cell
+			// (cells keep ids of their contents, and stale ids end up in
+			// building content lists), and gone from the clients that see it.
+			// Without this, killed creatures stayed on screen.
+			gSpatialIndexManager->RemoveObjectFromWorld(creature);
 
 			// if its a shuttle, remove it from the shuttle list
 			if(creature->getCreoGroup() == CreoGroup_Shuttle)
@@ -407,6 +460,11 @@ void WorldManager::destroyObject(Object* object)
 		{
 
 			BuildingObject* building = dynamic_cast<BuildingObject*>(object);
+			if(HouseObject* house = dynamic_cast<HouseObject*>(object))
+			{
+				if(gStructureManager)
+					gStructureManager->removeHouseSign(house);
+			}
 			if(building)
 			{				
 				//remove it out of the worldmanagers structurelist now that it is deleted
@@ -505,6 +563,16 @@ void WorldManager::destroyObject(Object* object)
 	}
 
 
+	// Make sure nothing in the spatial grid still points at the object once
+	// it is freed: not every caller removes creatures/objects from the world
+	// first, and a dangling grid entry crashes the next lookup (e.g. a player
+	// reconnecting nearby). Players were removed above; removal is a no-op
+	// for objects that are not in the grid.
+	if(object->getType() != ObjType_Player)
+	{
+		gSpatialIndexManager->getGrid()->RemoveObject(object);
+	}
+
 	// finally delete it
 	ObjectMap::iterator objMapIt = mObjectMap.find(object->getId());
 
@@ -514,8 +582,8 @@ void WorldManager::destroyObject(Object* object)
 	}
 	else
 	{
-		delete(object);
 		DLOG(WARNING) << "WorldManager::destroyObject: error removing from objectmap: " << object->getId();
+		delete(object);
 	}
 }
 

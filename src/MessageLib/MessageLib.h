@@ -29,6 +29,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #define ANH_ZONESERVER_MESSAGELIB_H
 
 #include <cstdint>
+#include <string>
 #include <vector>
 #include <list>
 #include <glm/glm.hpp>
@@ -273,7 +274,7 @@ public:
     bool				sendCraftAcknowledge(uint32 ackType,uint32 errorId,uint8 counter,PlayerObject* playerObject);
     bool				sendCraftExperimentResponse(uint32 ackType,uint32 resultId,uint8 counter,PlayerObject* playerObject);
     bool				sendSharedNetworkMessage(PlayerObject* playerObject,uint32 unknown1,uint32 unknown2);
-    void				sendCombatSpam(Object* attacker,Object* defender,int32 damage,BString stfFile,BString stfVar,Item* item = NULL,uint8 colorFlag = 0,BString customText = L"");
+    void				sendCombatSpam(Object* attacker,Object* defender,int32 damage,BString stfFile,BString stfVar,Item* item = NULL,uint8 colorFlag = 0,BString customText = L"", bool toSelf = true);
 
     
     /** Sends a fly text message for all those in range of the creature.
@@ -307,7 +308,7 @@ public:
     void sendFlyText(Object* source, PlayerObject* player, const std::string& stf_file, const std::string& stf_var, unsigned char red, unsigned char green, unsigned char blue, unsigned char display);
 
 
-    void				sendSelfPostureUpdate(PlayerObject* playerObject);
+    void				sendSelfPostureUpdate(CreatureObject* playerObject);
     void				sendSetWaypointActiveStatus(WaypointObject* waypointObject, bool active, PlayerObject* targetObject);
 
     // spatial
@@ -377,6 +378,12 @@ public:
     void				sendDataTransform053(Object* object);
     void				sendDataTransformWithParent053(Object* object);
     void				sendSitOnObject(CreatureObject* creatureObject);
+
+    // WeaponRanges (ObjController 0x140): the weapon's range data, for the
+    // client's accuracy display. Fields not documented (SWGANH wiki: LONG,
+    // then five INTs); data/script/combat/rules.lua (rules.clientRanges)
+    // decides them: layout "i" int32 or "f" float per value.
+    void				sendWeaponRanges(PlayerObject* player, uint64 weaponId, const std::string& layout, const std::vector<double>& values);
     void				sendDataTransformWithParent0B(Object* object);
     void				sendDataTransform0B(Object* object);
 
@@ -405,6 +412,7 @@ public:
 	bool				sendEquippedListUpdate_InRange(CreatureObject* creatureObject);
 	bool				sendEquippedItemUpdate_InRange(CreatureObject* creatureObject, uint64 itemId);
 	void				sendPostureUpdate(CreatureObject* creatureObject);
+	void				sendFactionRankUpdate(CreatureObject* creatureObject);
 	void				sendMoodUpdate(CreatureObject* creatureObject);
 	bool				sendBankCreditsUpdate(PlayerObject* playerObject);
 	bool				sendInventoryCreditsUpdate(PlayerObject* playerObject);
@@ -422,6 +430,7 @@ public:
 	void				sendTerrainNegotiation(CreatureObject* creatureObject);
 	void				sendMoodString(CreatureObject* creatureObject,BString animation);
 	void				sendWeaponIdUpdate(CreatureObject* creatureObject);
+	void				sendCombatLevelUpdate(CreatureObject* creatureObject);
 	void				sendIncapTimerUpdate(CreatureObject* creatureObject);
 	bool				sendSkillModUpdateCreo4(PlayerObject* playerObject);
 
@@ -666,6 +675,11 @@ private:
 	bool				_checkPlayer(uint64 playerId) const;
 
 	void				_sendToInRangeUnreliable(Message* message, Object* const object, unsigned char priority, bool to_self = true);
+	// As _sendToInRangeUnreliable, but each copy is addressed to its recipient:
+	// an object controller message the client shows only on its own object
+	// (combat spam).
+	// Only to players who also know `alsoKnownTo` (a combat spam's target), when given.
+	void				_sendToInRangeUnreliableAddressed(Message* message, Object* const object, unsigned char priority, bool toSelf = true, Object* alsoKnownTo = NULL);
 	void				_sendToInRange(Message* message, Object* const object, unsigned char priority, bool to_self = true) const;
 
 	void				_sendToInRangeUnreliableChat(Message* message, const CreatureObject* object, unsigned char priority, uint32_t crc);

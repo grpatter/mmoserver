@@ -166,7 +166,7 @@ void ObjectController::_handleWaypoint(uint64 targetId, Message* message, Object
     // Check and see if any parameters were passed to the /waypoint command. For
     // immediate purposes the length can be used to tell if anything or nothing was passed.
     if (waypoint_data.getLength()) {
-        int count = swscanf(waypoint_data.getUnicode16(), L"%f %f %f", &waypoint_position.x, &waypoint_position.y, &waypoint_position.z);
+        int count = swscanf(waypoint_data.getUnicode16().c_str(), L"%f %f %f", &waypoint_position.x, &waypoint_position.y, &waypoint_position.z);
 
         // If there are an invalid number of items then disregard and notify the player of the correct
         // format for the /waypoint command.
@@ -208,7 +208,6 @@ void ObjectController::_handleSetWaypointName(uint64 targetId,Message* message,O
     BString			name;
     Datapad* datapad			= player->getDataPad();
     WaypointObject*	waypoint	= datapad->getWaypointById(targetId);
-    int8			sql[1024],restStr[64],*sqlPointer;
 
     if(waypoint == NULL)
     {
@@ -225,13 +224,9 @@ void ObjectController::_handleSetWaypointName(uint64 targetId,Message* message,O
 
     name.convert(BSTRType_ANSI);
 
-    sprintf(sql,"UPDATE %s.waypoints SET name='",mDatabase->galaxy());
-    sqlPointer = sql + strlen(sql);
-    sqlPointer += mDatabase->escapeString(sqlPointer,name.getAnsi(),name.getLength());
-    sprintf(restStr,"' WHERE waypoint_id=%" PRIu64 "",targetId);
-    strcat(sql,restStr);
-
-    mDatabase->executeSqlAsync(NULL,NULL,sql);
+    mDatabase->executePreparedAsync(NULL, NULL,
+        std::string("UPDATE ") + mDatabase->galaxy() + ".waypoints SET name=? WHERE waypoint_id=" + std::to_string(targetId),
+        {name.getAnsi()});
     
 
     gMessageLib->sendUpdateWaypoint(waypoint,ObjectUpdateChange,player);
